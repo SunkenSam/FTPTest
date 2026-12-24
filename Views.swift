@@ -187,9 +187,16 @@ struct BrowseView: View {
             }
         }
         .fullScreenCover(item: $viewing) { i in
-            let sibs = FileKind.imageExts.contains(ext(i.name))
-                ? shown.filter { !$0.isDir && FileKind.imageExts.contains(ext($0.name)) }
-                : [i]
+            let sibs: [Item]
+            if FileKind.imageExts.contains(ext(i.name)) {
+                sibs = shown.filter { !$0.isDir && FileKind.imageExts.contains(ext($0.name)) }
+            } else if FileKind.videoExts.contains(ext(i.name)) {
+                sibs = shown.filter { !$0.isDir && FileKind.videoExts.contains(ext($0.name)) }
+            } else if FileKind.audioExts.contains(ext(i.name)) {
+                sibs = shown.filter { !$0.isDir && FileKind.audioExts.contains(ext($0.name)) }
+            } else {
+                sibs = [i]
+            }
             ViewerView(folder: model.path, siblings: sibs, item: i)
                 .environmentObject(model)
                 .environmentObject(store)
@@ -775,7 +782,7 @@ struct OfflineView: View {
     @State private var doomed: URL?
     @State private var viewing: LocalViewingItem?
 
-    private var offlineFilters: [FileKind] { [.all, .docs, .images, .notes] }
+    private var offlineFilters: [FileKind] { [.all, .docs, .images, .videos, .audio, .notes] }
 
     private var shownFiles: [URL] {
         files.filter { url in
@@ -892,7 +899,25 @@ struct OfflineView: View {
             .onAppear { load() }
             .fullScreenCover(item: $viewing) { entry in
                 let fake = Item(name: entry.url.lastPathComponent, isDir: false, isLink: false, size: entry.size, date: "", stamp: "")
-                ViewerView(folder: "", siblings: [fake], item: fake, localURL: entry.url)
+                let siblingURLs = files.filter { url in
+                    let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    if isDir { return false }
+                    if isVideoFile(entry.url.lastPathComponent) { return isVideoFile(url.lastPathComponent) }
+                    if isAudioFile(entry.url.lastPathComponent) { return isAudioFile(url.lastPathComponent) }
+                    return url == entry.url
+                }
+                let siblings = siblingURLs.map { url in
+                    Item(
+                        name: url.lastPathComponent,
+                        isDir: false,
+                        isLink: false,
+                        size: Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0),
+                        date: "",
+                        stamp: ""
+                    )
+                }
+                let localURLs = Dictionary(uniqueKeysWithValues: siblingURLs.map { ($0.lastPathComponent, $0) })
+                ViewerView(folder: "", siblings: siblings.isEmpty ? [fake] : siblings, item: fake, localURL: entry.url, localURLs: localURLs)
                     .environmentObject(model)
                     .environmentObject(store)
             }

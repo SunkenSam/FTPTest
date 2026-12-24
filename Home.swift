@@ -106,7 +106,18 @@ struct HomeView: View {
             .background(Theme.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .fullScreenCover(item: $viewing) { rec in
-                ViewerView(folder: rec.folder, siblings: [rec.toItem()], item: rec.toItem())
+                let visited = model.visited[rec.folder] ?? []
+                let siblings: [Item]
+                if isVideoFile(rec.name) {
+                    siblings = visited.filter { !$0.isDir && isVideoFile($0.name) }
+                } else if isAudioFile(rec.name) {
+                    siblings = visited.filter { !$0.isDir && isAudioFile($0.name) }
+                } else if FileKind.imageExts.contains(ext(rec.name)) {
+                    siblings = visited.filter { !$0.isDir && FileKind.imageExts.contains(ext($0.name)) }
+                } else {
+                    siblings = []
+                }
+                ViewerView(folder: rec.folder, siblings: siblings.isEmpty ? [rec.toItem()] : siblings, item: rec.toItem())
                     .environmentObject(model)
                     .environmentObject(store)
             }

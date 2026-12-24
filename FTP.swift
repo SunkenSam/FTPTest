@@ -119,7 +119,7 @@ final class FTP {
 
     func simple(_ c: String, _ ok: [Int]) throws { try expect(command(c), ok) }
 
-    private func transfer(_ c: String, offset: Int64 = 0, _ body: (Int32) throws -> Void) throws {
+    private func transfer(_ c: String, offset: Int64 = 0, allowAbort: Bool = false, _ body: (Int32) throws -> Void) throws {
         let server = socket(AF_INET, SOCK_STREAM, 0)
         defer { Darwin.close(server) }
         var a = try address(localIP, 0)
@@ -136,7 +136,7 @@ final class FTP {
         setOptions(fd)
         do { try body(fd) } catch { Darwin.close(fd); throw error }
         Darwin.close(fd)
-        try expect(reply(), [226, 250])
+        try expect(reply(), allowAbort ? [226, 250, 426, 450, 451] : [226, 250])
     }
 
     private func receive(_ fd: Int32, _ use: (Data) throws -> Void) throws {
@@ -179,6 +179,33 @@ final class FTP {
                 try file.write(contentsOf: d)
                 done += Int64(d.count)
                 try progress(done)
+            }
+        }
+    }
+
+    func size(_ remote: String) throws -> Int64 {
+        let r = try command("SIZE \(remote)")
+        try expect(r, [213])
+        guard let value = Int64(r.text.dropFirst(4).trimmingCharacters(in: .whitespaces)) else {
+            throw FTPError(text: "Router did not report a file size")
+        }
+        return value
+    }
+
+    /// Streams at most maxBytes starting at offset. The chunk handler returns
+    /// false when the consumer has gone away, so the FTP data socket can be
+    /// closed early instead of downloading the rest of a large media file.
+    func stream(_ remote: String, offset: Int64, maxBytes: Int64, chunk: (Data) throws -> Bool) throws {
+        var remaining = maxBytes
+        try transfer("RETR \(remote)", offset: offset, allowAbort: true) { fd in
+            var buffer = [UInt8](repeating: 0, count: 262144)
+            while remaining > 0 {
+                let wanted = Int(min(Int64(buffer.count), remaining))
+                let count = recv(fd, &buffer, wanted, 0)
+                if count == 0 { return }
+                if count < 0 { throw fail("Receive") }
+                remaining -= Int64(count)
+                if try !chunk(Data(buffer[0..<count])) { return }
             }
         }
     }

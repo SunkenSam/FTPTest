@@ -89,6 +89,8 @@ enum FileKind: String, CaseIterable, Identifiable {
     case folders = "Folders"
     case docs = "Docs"
     case images = "Images"
+    case videos = "Videos"
+    case audio = "Audio"
     case notes = "Notes"
     case starred = "Starred"
 
@@ -96,6 +98,8 @@ enum FileKind: String, CaseIterable, Identifiable {
 
     static let docExts: Set<String> = ["pdf", "doc", "docx", "txt", "md", "rtf", "xls", "xlsx", "csv", "ppt", "pptx"]
     static let imageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "gif", "webp"]
+    static let videoExts: Set<String> = ["mp4", "mov", "m4v", "3gp", "3gpp"]
+    static let audioExts: Set<String> = ["mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac"]
     static let noteExts: Set<String> = ["sdocx"]
 
     static func matches(name: String, isDir: Bool, filter: FileKind, isStarred: Bool = false) -> Bool {
@@ -105,6 +109,8 @@ enum FileKind: String, CaseIterable, Identifiable {
         case .folders: return isDir
         case .docs: return !isDir && docExts.contains(e)
         case .images: return !isDir && imageExts.contains(e)
+        case .videos: return !isDir && videoExts.contains(e)
+        case .audio: return !isDir && audioExts.contains(e)
         case .notes: return !isDir && noteExts.contains(e)
         case .starred: return isStarred
         }
@@ -231,6 +237,10 @@ struct FileBadge: View {
             return ("note.text", Theme.butter)
         case "jpg", "jpeg", "png", "heic", "gif", "webp":
             return ("photo.fill", Theme.sky)
+        case "mp4", "mov", "m4v", "3gp", "3gpp":
+            return ("play.rectangle.fill", Theme.peach)
+        case "mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac":
+            return ("music.note", Theme.sage)
         case "zip", "rar", "7z", "tar", "gz":
             return ("shippingbox.fill", Theme.peach)
         case "txt", "md", "rtf":

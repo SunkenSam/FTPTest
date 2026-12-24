@@ -7,7 +7,7 @@ import CryptoKit
 let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("view")
 let photoTypes: Set<String> = ["jpg", "jpeg", "png", "heic", "gif", "webp"]
 func ext(_ name: String) -> String { (name as NSString).pathExtension.lowercased() }
-func canView(_ name: String) -> Bool { photoTypes.contains(ext(name)) || ["pdf", "sdocx"].contains(ext(name)) }
+func canView(_ name: String) -> Bool { photoTypes.contains(ext(name)) || mediaTypes.contains(ext(name)) || ["pdf", "sdocx"].contains(ext(name)) }
 
 func cacheSize() -> Int64 {
     let files = FileManager.default.enumerator(at: cacheDir, includingPropertiesForKeys: [.fileSizeKey])
@@ -84,10 +84,12 @@ struct ViewerView: View {
     let folder: String
     let siblings: [Item]
     let localURL: URL?
+    let localURLs: [String: URL]
 
     @State private var item: Item
     @State private var document: PDFDocument?
     @State private var photoImage: UIImage?
+    @State private var mediaURL: URL?
     @State private var note: URL?
     @State private var status = "Loading…"
     @State private var page = 1
@@ -101,19 +103,25 @@ struct ViewerView: View {
     @State private var showChrome = true
     @State private var flag = Flag()
 
-    init(folder: String, siblings: [Item], item: Item, localURL: URL? = nil) {
+    init(folder: String, siblings: [Item], item: Item, localURL: URL? = nil, localURLs: [String: URL] = [:]) {
         self.folder = folder
         self.siblings = siblings
         self.localURL = localURL
+        self.localURLs = localURLs
         _item = State(initialValue: item)
     }
 
     private var remotePath: String { join(folder, item.name) }
+    private var currentLocalURL: URL? { localURLs[item.name] ?? localURL }
     private var fileKey: String {
-        localURL.map { "local|\($0.path)" } ?? cacheKey(remote: remotePath, size: item.size, stamp: item.stamp)
+        currentLocalURL.map { "local|\($0.path)" } ?? cacheKey(remote: remotePath, size: item.size, stamp: item.stamp)
     }
     private var isPhoto: Bool { photoTypes.contains(ext(item.name)) }
-    private var isStarred: Bool { localURL == nil && store.isStarred(remotePath) }
+    private var isMedia: Bool { isMediaFile(item.name) }
+    private var siblingIndex: Int? { siblings.firstIndex(of: item) }
+    private var canPreviousMedia: Bool { (siblingIndex ?? 0) > 0 }
+    private var canNextMedia: Bool { (siblingIndex ?? Int.max) < siblings.count - 1 }
+    private var isStarred: Bool { currentLocalURL == nil && store.isStarred(remotePath) }
 
     var body: some View {
         ZStack {
@@ -152,6 +160,19 @@ struct ViewerView: View {
                     onTap: { toggleChrome() }
                 )
                 .id(dir)
+                .ignoresSafeArea(edges: .bottom)
+            } else if isMedia, let mediaURL {
+                MediaPlayerView(
+                    url: mediaURL,
+                    title: item.name,
+                    isVideo: isVideoFile(item.name),
+                    resumeKey: "rf_media_pos_" + fileKey,
+                    canPrevious: canPreviousMedia,
+                    canNext: canNextMedia,
+                    onPrevious: { move(-1) },
+                    onNext: { move(1) }
+                )
+                .id(item.id)
                 .ignoresSafeArea(edges: .bottom)
             } else if isPhoto, let img = photoImage {
                 PhotoZoomView(
@@ -244,7 +265,7 @@ struct ViewerView: View {
                 .overlay(Capsule().strokeBorder(Theme.outline, lineWidth: 1))
 
             Menu {
-                if localURL == nil {
+                if currentLocalURL == nil {
                     Button {
                         store.toggleStar(item, in: folder)
                     } label: {
@@ -255,7 +276,7 @@ struct ViewerView: View {
                     } label: {
                         Label("Download", systemImage: "arrow.down.circle")
                     }
-                } else if let url = localURL {
+                } else if let url = currentLocalURL {
                     ShareLink(item: url) {
                         Label("Share", systemImage: "square.and.arrow.up")
                     }
@@ -368,6 +389,7 @@ struct ViewerView: View {
         noteSizes = []
         document = nil
         photoImage = nil
+        mediaURL = nil
         note = nil
         page = 1
         totalPages = 0
@@ -376,12 +398,24 @@ struct ViewerView: View {
         status = "Loading…"
         flag = Flag()
 
-        if localURL == nil {
+        if currentLocalURL == nil {
             store.recordRecent(item, in: folder)
         }
 
+        if isMedia {
+            if let local = currentLocalURL {
+                mediaURL = local
+            } else {
+                mediaURL = FTPStreamProxy.shared.url(remote: remotePath, size: item.size, name: item.name)
+                if mediaURL == nil {
+                    status = "Couldn’t start the local media stream."
+                }
+            }
+            return
+        }
+
         // Direct local file path (from Offline tab)
-        if let local = localURL {
+        if let local = currentLocalURL {
             if ext(local.lastPathComponent) != "sdocx" {
                 showFile(local)
             } else {
