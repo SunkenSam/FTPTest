@@ -45,6 +45,10 @@ struct ViewerView: View {
     @State private var status = "Loading…"
     @State private var page = 1
     @State private var incomplete = false
+    @State private var noteDir: URL?
+    @State private var noteCount = 0
+    @State private var noteIndex = 1
+    @State private var notePage: URL?
     @State private var flag = Flag()
 
     init(folder: String, siblings: [Item], item: Item) {
@@ -58,21 +62,22 @@ struct ViewerView: View {
             ZStack {
                 paper.ignoresSafeArea()
                 if let note = note {
-                    NoteConverter(note: note, progress: { status = "Preparing note…\n" + $0 }) { data, error in
+                    NoteConverter(note: note, progress: { status = "Preparing note…\n" + $0 }) { count, error in
                         self.note = nil
-                        if let data = data {
-                            // A partial result gets its own name so it is never reused as the cached copy.
-                            let out = note.appendingPathExtension(error == nil ? "pdf" : "partial.pdf")
-                            try? data.write(to: out)
-                            incomplete = error != nil
-                            show(out)
+                        if count > 0 {
+                            let dir = note.appendingPathExtension("svg")
+                            // Written only after a complete run, so a partial result is converted again next time.
+                            if error == nil { try? String(count).write(to: dir.appendingPathComponent("done"), atomically: true, encoding: .utf8) }
+                            openNote(dir, count: count, partial: error != nil)
                         } else {
                             status = error ?? "Couldn’t open this note."
                         }
                     }
                     .frame(width: 1, height: 1).opacity(0.01)
                 }
-                if let document = document {
+                if let notePage = notePage {
+                    SVGPage(url: notePage).id(notePage)
+                } else if let document = document {
                     PDFViewer(document: document, swipe: move)
                 } else {
                     Text(status).multilineTextAlignment(.center).padding()
@@ -83,7 +88,15 @@ struct ViewerView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) { Button("Close") { flag.on = true; dismiss() } }
                 ToolbarItem(placement: .bottomBar) {
-                    if let d = document, d.pageCount > 1 || incomplete { Text("Page \(page) of \(d.pageCount)" + (incomplete ? " (incomplete)" : "")) }
+                    if noteCount > 0 {
+                        HStack(spacing: 24) {
+                            Button { showNotePage(noteIndex - 1) } label: { Image(systemName: "chevron.left") }.disabled(noteIndex <= 1)
+                            Text("Page \(noteIndex) of \(noteCount)" + (incomplete ? " (incomplete)" : ""))
+                            Button { showNotePage(noteIndex + 1) } label: { Image(systemName: "chevron.right") }.disabled(noteIndex >= noteCount)
+                        }
+                    } else if let d = document, d.pageCount > 1 {
+                        Text("Page \(page) of \(d.pageCount)")
+                    }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .PDFViewPageChanged)) { n in
@@ -113,7 +126,33 @@ struct ViewerView: View {
         if document == nil { status = "This file can’t be displayed." }
     }
 
+    func openNote(_ dir: URL, count: Int, partial: Bool) {
+        noteDir = dir
+        noteCount = count
+        incomplete = partial
+        showNotePage(1)
+    }
+
+    // Only the page on screen is loaded into memory.
+    func showNotePage(_ n: Int) {
+        guard let dir = noteDir, n >= 1, n <= noteCount else { return }
+        noteIndex = n
+        // A small page around the SVG gives fit-to-width and pinch zoom.
+        let html = "<meta name=viewport content='width=device-width,initial-scale=1,maximum-scale=8'><body style='margin:0'><img src='\(n).svg' style='width:100%'>"
+        let url = dir.appendingPathComponent("\(n).html")
+        do {
+            try html.write(to: url, atomically: true, encoding: .utf8)
+            notePage = url
+        } catch {
+            notePage = nil
+            status = "Page \(n) can’t be displayed."
+        }
+    }
+
     func load() {
+        noteDir = nil
+        noteCount = 0
+        notePage = nil
         document = nil
         note = nil
         page = 1
@@ -144,9 +183,11 @@ struct ViewerView: View {
                 }
                 DispatchQueue.main.async {
                     if current.on { return }
-                    let converted = file.appendingPathExtension("pdf")
+                    let pages = file.appendingPathExtension("svg")
                     if ext(wanted.name) != "sdocx" { show(file) }
-                    else if FileManager.default.fileExists(atPath: converted.path) { show(converted) }
+                    else if let text = try? String(contentsOf: pages.appendingPathComponent("done"), encoding: .utf8), let count = Int(text) {
+                        openNote(pages, count: count, partial: false)
+                    }
                     else { status = "Preparing note…"; note = file }
                 }
             } catch {
@@ -190,25 +231,38 @@ struct PDFViewer: UIViewRepresentable {
     }
 }
 
-/// Runs the bundled WebAssembly parser in a hidden web view and returns PDF data.
+struct SVGPage: UIViewRepresentable {
+    let url: URL
+
+    func makeUIView(context: Context) -> WKWebView {
+        let view = WKWebView()
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        return view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {}
+}
+
+/// Runs the bundled WebAssembly parser in a hidden web view and saves one SVG per page.
 struct NoteConverter: UIViewRepresentable {
     let note: URL
     let progress: (String) -> Void
-    let done: (Data?, String?) -> Void
+    let done: (Int, String?) -> Void
 
     final class Coordinator: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, WKNavigationDelegate {
         var progress: (String) -> Void = { _ in }
         var note: URL?
-        var done: (Data?, String?) -> Void = { _, _ in }
-        private var parts: [PDFDocument] = []
-        private let merged = PDFDocument()
+        var done: (Int, String?) -> Void = { _, _ in }
+        private var saved = 0
         private var step = "Starting"
         private var finished = false
 
         private func finish(_ error: String?) {
             if finished { return }
             finished = true
-            done(merged.pageCount > 0 ? merged.dataRepresentation() : nil, error)
+            done(saved, error)
         }
 
         static let html = """
@@ -229,14 +283,7 @@ struct NoteConverter: UIViewRepresentable {
           const total = session.page_count;
           for (let i = 0; i < total; i++) {
             post('step:Drawing page ' + (i + 1) + ' of ' + total);
-            const pdf = session.render_pdf(i, 'auto');
-            const url = await new Promise((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(reader.result);
-              reader.onerror = () => reject(reader.error);
-              reader.readAsDataURL(new Blob([pdf]));
-            });
-            post('page:' + url.split(',')[1]);
+            post('page:' + session.render_svg(i, 'light'));
           }
           post('done:');
         } catch (e) { post('error:' + e); }
@@ -272,15 +319,19 @@ struct NoteConverter: UIViewRepresentable {
                 step = String(text.dropFirst(5))
                 progress(step)
             } else if text.hasPrefix("page:") {
-                guard let data = Data(base64Encoded: String(text.dropFirst(5))), let part = PDFDocument(data: data) else {
+                guard let note = note else {
                     return finish("A page couldn’t be read.\nLast step: \(step)")
                 }
-                parts.append(part)
-                for i in 0..<part.pageCount {
-                    if let p = part.page(at: i) { merged.insert(p, at: merged.pageCount) }
+                do {
+                    let dir = note.appendingPathExtension("svg")
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try Data(text.dropFirst(5).utf8).write(to: dir.appendingPathComponent("\(saved + 1).svg"))
+                    saved += 1
+                } catch {
+                    finish("Couldn’t save a page: \(error.localizedDescription)")
                 }
             } else if text == "done:" {
-                finish(merged.pageCount > 0 ? nil : "This note has no pages to show.")
+                finish(saved > 0 ? nil : "This note has no pages to show.")
             } else {
                 finish("Couldn’t open this note.\n\(text.prefix(200))\nLast step: \(step)")
             }
