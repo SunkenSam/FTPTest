@@ -96,6 +96,9 @@ final class NoteScrollContainerView: UIView {
         pageLabel.alpha = 0
         addSubview(pageLabel)
 
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.contentInset = .zero
+        webView.scrollView.scrollIndicatorInsets = .zero
         webView.scrollView.showsVerticalScrollIndicator = false
         webView.scrollView.showsHorizontalScrollIndicator = false
         webView.scrollView.panGestureRecognizer.addTarget(self, action: #selector(scrollPanChanged(_:)))
@@ -401,7 +404,7 @@ struct NoteScrollView: UIViewRepresentable {
         config.userContentController.add(context.coordinator, name: "tap")
         let view = WKWebView(frame: .zero, configuration: config)
         view.isOpaque = false
-        view.backgroundColor = UIColor(red: 0x1B/255.0, green: 0x21/255.0, blue: 0x1D/255.0, alpha: 1)
+        view.backgroundColor = .black
         view.scrollView.backgroundColor = view.backgroundColor
         view.navigationDelegate = context.coordinator
 

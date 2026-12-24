@@ -316,7 +316,7 @@ struct ViewerView: View {
                     onTap: { toggleChrome() }
                 )
                 .id(dir)
-                .ignoresSafeArea(edges: .bottom)
+                .ignoresSafeArea()
             } else if isMedia, mediaURL != nil {
                 MediaPlayerView(queue: mediaQueue, startIndex: siblingIndex ?? 0)
                     .id(item.id)
