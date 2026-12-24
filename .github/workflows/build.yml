@@ -8,17 +8,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile and package
         run: |
-          APP=Payload/FTPTest.app
+          APP=Payload/RouterFiles.app
           mkdir -p $APP
           xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -parse-as-library \
-            -Xlinker -headerpad_max_install_names App.swift FTP.swift -o $APP/FTPTest
+            -Xlinker -headerpad_max_install_names *.swift -o $APP/RouterFiles
           cat > $APP/Info.plist <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
-            <key>CFBundleIdentifier</key><string>com.personal.ftptest</string>
-            <key>CFBundleName</key><string>FTP Test</string>
-            <key>CFBundleExecutable</key><string>FTPTest</string>
+            <key>CFBundleIdentifier</key><string>com.personal.routerfiles</string>
+            <key>CFBundleName</key><string>Router Files</string>
+            <key>CFBundleExecutable</key><string>RouterFiles</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>1.0</string>
             <key>CFBundleVersion</key><string>1</string>
@@ -31,8 +31,8 @@ jobs:
           </dict></plist>
           PLIST
           codesign -s - $APP
-          zip -qr FTPTest.ipa Payload
+          zip -qr RouterFiles.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: FTPTest
-          path: FTPTest.ipa
+          name: RouterFiles
+          path: RouterFiles.ipa
