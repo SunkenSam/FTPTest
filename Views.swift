@@ -23,7 +23,7 @@ struct BrowseView: View {
     @State private var clash: [URL] = []
     @State private var viewing: Item?
     @State private var searchEverywhere = false
-    @State private var shareURL: URL?
+    @State private var shareURL: ShareURL?
     @State private var preparingShare = false
 
     private var browseFilters: [FileKind] { FileKind.allCases }
@@ -285,8 +285,8 @@ struct BrowseView: View {
             Button("Overwrite", role: .destructive) { clash.forEach(upload) }
             Button("Skip", role: .cancel) {}
         }
-        .sheet(item: $shareURL) { url in
-            ActivityView(items: [url])
+        .sheet(item: $shareURL) { share in
+            ActivityView(items: [share.url])
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
@@ -319,7 +319,7 @@ struct BrowseView: View {
                 }
                 DispatchQueue.main.async {
                     preparingShare = false
-                    shareURL = destination
+                    shareURL = ShareURL(url: destination)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -766,8 +766,9 @@ struct BrowseView: View {
     }
 }
 
-extension URL: @retroactive Identifiable {
-    public var id: String { absoluteString }
+struct ShareURL: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
 }
 
 struct ActivityView: UIViewControllerRepresentable {
