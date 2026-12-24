@@ -1,6 +1,9 @@
 name: Build IPA
 on: [push, workflow_dispatch]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -102,7 +105,22 @@ jobs:
           cp package/sdocx.js package/sdocx_bg.wasm $APP/
           codesign -s - $APP
           zip -qr RouterFiles.ipa Payload
+          zip -qj RouterFiles.zip RouterFiles.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: RouterFiles
           path: RouterFiles.ipa
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=v1.0.2
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" RouterFiles.ipa RouterFiles.zip --clobber
+          else
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --title "Router Files 1.0 (build 2)" \
+              --notes "Design Polish Plan Stages A–D complete: warm green-black dark-first theme, 5-tab layout, Home with pins/stars/recents/local search, lazy-loading scrolling .sdocx viewer, continuous vertical PDFView, pinch/double-tap photo viewer, grouped Transfers, Offline viewer, recursive folder download, and custom app icon." \
+              RouterFiles.ipa RouterFiles.zip
+          fi
