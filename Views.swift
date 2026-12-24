@@ -23,13 +23,14 @@ struct BrowseView: View {
     @State private var clash: [URL] = []
     @State private var viewing: Item?
 
-    private var browseFilters: [FileKind] { [.all, .folders, .docs, .images, .notes] }
+    private var browseFilters: [FileKind] { FileKind.allCases }
 
     private var shown: [Item] {
         model.items
             .filter { item in
+                let full = join(model.path, item.name)
                 let matchesSearch = search.isEmpty || item.name.localizedCaseInsensitiveContains(search)
-                let matchesFilter = FileKind.matches(name: item.name, isDir: item.isDir, filter: filter)
+                let matchesFilter = FileKind.matches(name: item.name, isDir: item.isDir, filter: filter, isStarred: store.isStarred(full))
                 return matchesSearch && matchesFilter
             }
             .sorted { a, b in
@@ -447,16 +448,26 @@ struct BrowseView: View {
 
     private func fileGridCard(_ item: Item) -> some View {
         let isPicked = picked.contains(item)
+        let full = join(model.path, item.name)
+        let starred = store.isStarred(full)
+        let thumb = cachedImageThumbnail(remote: full, size: item.size, stamp: item.stamp, name: item.name)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
-                FileBadge(name: item.name, size: 44)
+                FileBadge(name: item.name, size: 44, thumbnail: thumb)
                 Spacer()
                 if selecting {
                     Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
                         .font(.title3)
                         .foregroundColor(isPicked ? Theme.sage : Theme.softText)
                 } else {
-                    itemMenu(item)
+                    HStack(spacing: 2) {
+                        if starred {
+                            Image(systemName: "star.fill")
+                                .font(.caption)
+                                .foregroundColor(Theme.butter)
+                        }
+                        itemMenu(item)
+                    }
                 }
             }
             Text(item.name)
@@ -476,12 +487,16 @@ struct BrowseView: View {
         )
         .contentShape(Rectangle())
         .onTapGesture { tap(item) }
+        .contextMenu { itemMenuItems(item) }
     }
 
     private func listRow(_ item: Item) -> some View {
         let isPicked = picked.contains(item)
         let full = join(model.path, item.name)
         let count = item.isDir ? model.folderCount(for: full) : nil
+        let starred = !item.isDir && store.isStarred(full)
+        let pinned = item.isDir && store.isPinned(full)
+        let thumb = item.isDir ? nil : cachedImageThumbnail(remote: full, size: item.size, stamp: item.stamp, name: item.name)
         return HStack(spacing: 12) {
             if selecting {
                 Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
@@ -492,13 +507,24 @@ struct BrowseView: View {
             if item.isDir {
                 FolderIcon(name: item.name, size: 40)
             } else {
-                FileBadge(name: item.name, size: 42)
+                FileBadge(name: item.name, size: 42, thumbnail: thumb)
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(item.name)
-                    .font(.body.weight(.medium))
-                    .foregroundColor(Theme.text)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(item.name)
+                        .font(.body.weight(.medium))
+                        .foregroundColor(Theme.text)
+                        .lineLimit(1)
+                    if pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.caption2)
+                            .foregroundColor(Theme.peach)
+                    } else if starred {
+                        Image(systemName: "star.fill")
+                            .font(.caption2)
+                            .foregroundColor(Theme.butter)
+                    }
+                }
                 if item.isDir {
                     Text(count.map { "\($0) items" } ?? (item.date.isEmpty ? "Folder" : item.date))
                         .font(.caption)
@@ -521,25 +547,45 @@ struct BrowseView: View {
         )
         .contentShape(Rectangle())
         .onTapGesture { tap(item) }
+        .contextMenu { itemMenuItems(item) }
+    }
+
+    @ViewBuilder
+    private func itemMenuItems(_ item: Item) -> some View {
+        let full = join(model.path, item.name)
+        if item.isDir {
+            Button {
+                store.togglePin(item, in: model.path)
+            } label: {
+                Label(store.isPinned(full) ? "Unpin" : "Pin to Home",
+                      systemImage: store.isPinned(full) ? "pin.slash" : "pin")
+            }
+        } else {
+            Button {
+                store.toggleStar(item, in: model.path)
+            } label: {
+                Label(store.isStarred(full) ? "Unstar" : "Star",
+                      systemImage: store.isStarred(full) ? "star.slash" : "star")
+            }
+            Button { download(item) } label: { Label("Download", systemImage: "arrow.down.circle") }
+        }
+        Button {
+            renaming = item
+            text = item.name
+            naming = true
+        } label: { Label("Rename", systemImage: "pencil") }
+        Button {
+            model.moving = [full]
+        } label: { Label("Move", systemImage: "folder") }
+        Divider()
+        Button(role: .destructive) {
+            doomed = [item]
+        } label: { Label("Delete", systemImage: "trash") }
     }
 
     private func itemMenu(_ item: Item) -> some View {
         Menu {
-            if !item.isDir {
-                Button { download(item) } label: { Label("Download", systemImage: "arrow.down.circle") }
-            }
-            Button {
-                renaming = item
-                text = item.name
-                naming = true
-            } label: { Label("Rename", systemImage: "pencil") }
-            Button {
-                model.moving = [join(model.path, item.name)]
-            } label: { Label("Move", systemImage: "folder") }
-            Divider()
-            Button(role: .destructive) {
-                doomed = [item]
-            } label: { Label("Delete", systemImage: "trash") }
+            itemMenuItems(item)
         } label: {
             Image(systemName: "ellipsis")
                 .foregroundColor(Theme.softText)
@@ -601,83 +647,19 @@ struct BrowseView: View {
     }
 }
 
-// MARK: - Home Placeholder (Stage C builds full Home.swift)
-
-struct HomePlaceholderView: View {
-    @EnvironmentObject var model: Model
-    @AppStorage("displayName") private var displayName = ""
-    @AppStorage("host") private var host = "192.168.1.1"
-    var goToBrowse: () -> Void
-
-    private var greeting: String {
-        let hour = Calendar.current.component(.hour, from: Date())
-        let base = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening"
-        let name = displayName.trimmingCharacters(in: .whitespaces)
-        return name.isEmpty ? base : "\(base), \(name)"
-    }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: Theme.sectionGap) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Theme.largeTitle(greeting)
-                        Image(systemName: "leaf.fill")
-                            .foregroundColor(Theme.sage)
-                            .font(.title3)
-                    }
-                    .padding(.top, 8)
-
-                    HStack(spacing: 12) {
-                        Circle()
-                            .fill(model.connected ? Theme.sage : Theme.rose)
-                            .frame(width: 10, height: 10)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(host)
-                                .font(.headline)
-                                .foregroundColor(Theme.text)
-                            Text(model.connected ? "Connected" : "Not connected yet")
-                                .font(.caption)
-                                .foregroundColor(Theme.softText)
-                        }
-                        Spacer()
-                        Button(model.connected ? "Browse" : "Connect") {
-                            if !model.connected { model.run(to: "/") }
-                            goToBrowse()
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(Color(UIColor(red: 0.11, green: 0.13, blue: 0.11, alpha: 1)))
-                        .padding(.horizontal, 16)
-                        .frame(minHeight: 38)
-                        .background(Theme.sage, in: Capsule())
-                    }
-                    .softCard()
-
-                    EmptyState(
-                        icon: "pin",
-                        message: "Pins, stars, recent files, and local search arrive in Stage C.",
-                        buttonTitle: "Open Browse",
-                        action: goToBrowse
-                    )
-                }
-                .padding(.horizontal, Theme.screenPadding)
-                .padding(.bottom, 32)
-            }
-            .background(Theme.background.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
-        }
-    }
-}
-
 // MARK: - Transfers View
 
 struct TransfersView: View {
     @EnvironmentObject var model: Model
 
+    private var activeJobs: [Job] { model.jobs.reversed().filter(\.isActive) }
+    private var failedJobs: [Job] { model.jobs.reversed().filter(\.isFailed) }
+    private var doneJobs: [Job] { model.jobs.reversed().filter(\.isDone) }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: Theme.cardGap) {
+                VStack(alignment: .leading, spacing: Theme.sectionGap) {
                     if model.jobs.isEmpty {
                         EmptyState(
                             icon: "arrow.up.arrow.down",
@@ -685,45 +667,14 @@ struct TransfersView: View {
                         )
                         .padding(.top, 40)
                     } else {
-                        ForEach(model.jobs.reversed()) { job in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 12) {
-                                    FileBadge(name: job.name, size: 40)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(job.name)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundColor(Theme.text)
-                                            .lineLimit(1)
-                                        Text((job.upload ? "Upload" : "Download") + " · \(job.state)")
-                                            .font(.caption)
-                                            .foregroundColor(job.isFailed ? Theme.rose : Theme.softText)
-                                    }
-                                    Spacer()
-                                    if job.isActive {
-                                        Button("Cancel") { model.cancel(job.id) }
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundColor(Theme.rose)
-                                    } else if job.isFailed {
-                                        Button("Retry") { model.start(job.id) }
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundColor(Theme.peach)
-                                    }
-                                }
-                                ProgressView(value: min(Double(job.done), Double(job.total)), total: max(Double(job.total), 1))
-                                    .tint(job.isFailed ? Theme.rose : Theme.sage)
-                                HStack {
-                                    Text("\(bytes(job.done)) of \(bytes(job.total))")
-                                        .font(.caption)
-                                        .foregroundColor(Theme.softText)
-                                    Spacer()
-                                    if job.speed > 0 {
-                                        Text("\(bytes(Int64(job.speed)))/s")
-                                            .font(.caption)
-                                            .foregroundColor(Theme.sage)
-                                    }
-                                }
-                            }
-                            .softCard()
+                        if !activeJobs.isEmpty {
+                            section("Active", jobs: activeJobs)
+                        }
+                        if !failedJobs.isEmpty {
+                            section("Failed", jobs: failedJobs)
+                        }
+                        if !doneJobs.isEmpty {
+                            section("Done", jobs: doneJobs)
                         }
                     }
                 }
@@ -733,12 +684,72 @@ struct TransfersView: View {
             .background(Theme.background.ignoresSafeArea())
             .navigationTitle("Transfers")
             .toolbar {
-                if model.jobs.contains(where: \.isDone) {
+                if !doneJobs.isEmpty {
                     ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("Clear finished") { model.clearFinished() }
-                            .foregroundColor(Theme.peach)
+                        Button("Clear finished") {
+                            Theme.haptic(.light)
+                            model.clearFinished()
+                        }
+                        .foregroundColor(Theme.peach)
                     }
                 }
+            }
+        }
+    }
+
+    private func section(_ title: String, jobs: [Job]) -> some View {
+        VStack(alignment: .leading, spacing: Theme.cardGap) {
+            Theme.sectionTitle("\(title) (\(jobs.count))")
+            ForEach(jobs) { job in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        FileBadge(name: job.name, size: 40)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(job.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundColor(Theme.text)
+                                .lineLimit(1)
+                            Text((job.upload ? "Upload" : "Download") + " · \(job.state)")
+                                .font(.caption)
+                                .foregroundColor(job.isFailed ? Theme.rose : (job.isDone ? Theme.sage : Theme.softText))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        if job.isActive {
+                            Button("Cancel") {
+                                Theme.haptic(.light)
+                                model.cancel(job.id)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(Theme.rose)
+                            .frame(minHeight: 36)
+                        } else if job.isFailed {
+                            Button("Retry") {
+                                Theme.haptic(.light)
+                                model.start(job.id)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(Theme.peach)
+                            .frame(minHeight: 36)
+                        }
+                    }
+                    if !job.isDone {
+                        ProgressView(value: min(Double(job.done), Double(job.total)), total: max(Double(job.total), 1))
+                            .tint(job.isFailed ? Theme.rose : Theme.sage)
+                    }
+                    HStack {
+                        Text(job.isDone ? bytes(job.total) : "\(bytes(job.done)) of \(bytes(job.total))")
+                            .font(.caption)
+                            .foregroundColor(Theme.softText)
+                        Spacer()
+                        if job.speed > 0 && job.isActive {
+                            Text("\(bytes(Int64(job.speed)))/s")
+                                .font(.caption)
+                                .foregroundColor(Theme.sage)
+                        }
+                    }
+                }
+                .softCard()
             }
         }
     }
@@ -746,9 +757,28 @@ struct TransfersView: View {
 
 // MARK: - Offline View
 
+struct LocalViewingItem: Identifiable {
+    var id: String { url.path }
+    let url: URL
+    let size: Int64
+}
+
 struct OfflineView: View {
+    @EnvironmentObject var model: Model
+    @EnvironmentObject var store: Store
     @State private var files: [URL] = []
+    @State private var filter: FileKind = .all
     @State private var doomed: URL?
+    @State private var viewing: LocalViewingItem?
+
+    private var offlineFilters: [FileKind] { [.all, .docs, .images, .notes] }
+
+    private var shownFiles: [URL] {
+        files.filter { url in
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            return FileKind.matches(name: url.lastPathComponent, isDir: isDir, filter: filter)
+        }
+    }
 
     private var totalBytes: Int64 {
         files.reduce(0) { sum, url in
@@ -760,28 +790,50 @@ struct OfflineView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.cardGap) {
-                    if files.isEmpty {
-                        EmptyState(
-                            icon: "iphone",
-                            message: "Files you download from your router stay here for offline use."
-                        )
-                        .padding(.top, 40)
-                    } else {
-                        Text("\(files.count) files · \(bytes(totalBytes))")
+                    if !files.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(offlineFilters) { kind in
+                                    Chip(title: kind.rawValue, selected: filter == kind) {
+                                        filter = kind
+                                    }
+                                }
+                            }
+                        }
+
+                        Text("\(shownFiles.count) items · \(bytes(totalBytes)) total")
                             .font(.caption)
                             .foregroundColor(Theme.softText)
                             .padding(.horizontal, 4)
+                    }
 
-                        ForEach(files, id: \.self) { url in
+                    if shownFiles.isEmpty {
+                        EmptyState(
+                            icon: files.isEmpty ? "iphone" : "magnifyingglass",
+                            message: files.isEmpty
+                                ? "Files you download from your router stay here for offline viewing."
+                                : "No offline items match this filter.",
+                            buttonTitle: files.isEmpty ? nil : "Show all",
+                            action: { filter = .all }
+                        )
+                        .padding(.top, 40)
+                    } else {
+                        ForEach(shownFiles, id: \.self) { url in
+                            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                             let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                            let thumb = isDir ? nil : downsampledThumbnail(at: url, maxPixel: 120)
                             HStack(spacing: 12) {
-                                FileBadge(name: url.lastPathComponent, size: 42)
+                                if isDir {
+                                    FolderIcon(name: url.lastPathComponent, size: 40)
+                                } else {
+                                    FileBadge(name: url.lastPathComponent, size: 44, thumbnail: thumb)
+                                }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(url.lastPathComponent)
                                         .font(.subheadline.weight(.medium))
                                         .foregroundColor(Theme.text)
                                         .lineLimit(1)
-                                    Text(bytes(size))
+                                    Text(isDir ? "Folder" : bytes(size))
                                         .font(.caption)
                                         .foregroundColor(Theme.softText)
                                 }
@@ -791,6 +843,7 @@ struct OfflineView: View {
                                         .foregroundColor(Theme.sage)
                                         .frame(width: 40, height: 40)
                                 }
+                                .accessibilityLabel("Share \(url.lastPathComponent)")
                                 Button {
                                     doomed = url
                                 } label: {
@@ -798,8 +851,32 @@ struct OfflineView: View {
                                         .foregroundColor(Theme.rose)
                                         .frame(width: 40, height: 40)
                                 }
+                                .accessibilityLabel("Delete \(url.lastPathComponent)")
                             }
                             .softCard(padding: 12)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if !isDir && canView(url.lastPathComponent) {
+                                    viewing = LocalViewingItem(url: url, size: size)
+                                }
+                            }
+                            .contextMenu {
+                                if !isDir && canView(url.lastPathComponent) {
+                                    Button {
+                                        viewing = LocalViewingItem(url: url, size: size)
+                                    } label: {
+                                        Label("Open", systemImage: "eye")
+                                    }
+                                }
+                                ShareLink(item: url) {
+                                    Label("Share", systemImage: "square.and.arrow.up")
+                                }
+                                Button(role: .destructive) {
+                                    doomed = url
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
                         }
                     }
                 }
@@ -809,6 +886,12 @@ struct OfflineView: View {
             .background(Theme.background.ignoresSafeArea())
             .navigationTitle("Offline")
             .onAppear { load() }
+            .fullScreenCover(item: $viewing) { entry in
+                let fake = Item(name: entry.url.lastPathComponent, isDir: false, isLink: false, size: entry.size, date: "", stamp: "")
+                ViewerView(folder: "", siblings: [fake], item: fake, localURL: entry.url)
+                    .environmentObject(model)
+                    .environmentObject(store)
+            }
             .alert("Delete this copy from your iPhone?", isPresented: Binding(get: { doomed != nil }, set: { if !$0 { doomed = nil } })) {
                 Button("Delete", role: .destructive) {
                     if let u = doomed { try? FileManager.default.removeItem(at: u) }
@@ -820,7 +903,7 @@ struct OfflineView: View {
     }
 
     func load() {
-        files = ((try? FileManager.default.contentsOfDirectory(at: downloads, includingPropertiesForKeys: [.fileSizeKey])) ?? [])
+        files = ((try? FileManager.default.contentsOfDirectory(at: downloads, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey])) ?? [])
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 }
@@ -978,7 +1061,7 @@ struct RouterFilesApp: App {
     @StateObject private var model = Model()
     @StateObject private var store = Store()
     @AppStorage("theme") private var theme = 2
-    @State private var tab = 1
+    @State private var tab = 0
 
     init() {
         let nav = UINavigationBarAppearance()
@@ -1015,7 +1098,7 @@ struct RouterFilesApp: App {
     var body: some Scene {
         WindowGroup {
             TabView(selection: $tab) {
-                HomePlaceholderView(goToBrowse: { tab = 1 })
+                HomeView(goToBrowse: { tab = 1 })
                     .tabItem { Label("Home", systemImage: "house") }
                     .tag(0)
                 BrowseView()
