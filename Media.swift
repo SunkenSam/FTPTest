@@ -331,6 +331,7 @@ struct MediaQueueItem: Identifiable, Hashable {
     let isVideo: Bool
     let resumeKey: String
     var subtitles: [MediaSubtitleOption] = []
+    var lyrics: [MediaSubtitleOption] = []
 }
 
 enum MediaRepeatMode: String, CaseIterable {
@@ -469,6 +470,23 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
 
     func setAspectFill(_ fill: Bool) {
         vlc.scaleFactor = fill ? 1.35 : 0
+    }
+
+    func setAspectMode(_ mode: Int) {
+        switch mode {
+        case 1:
+            vlc.videoAspectRatio = nil
+            vlc.cropGeometry = nil
+            vlc.scaleFactor = 1.35
+        case 2:
+            vlc.scaleFactor = 0
+            vlc.cropGeometry = nil
+            vlc.videoAspectRatio = "39:18"
+        default:
+            vlc.scaleFactor = 0
+            vlc.cropGeometry = nil
+            vlc.videoAspectRatio = nil
+        }
     }
 
     private func refreshTracks() {
@@ -621,7 +639,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
 
     private func startTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             self?.refresh()
         }
     }
@@ -759,8 +777,10 @@ struct MediaPlayerView: View {
     @State private var scrubbing = false
     @State private var showControls = true
     @State private var locked = false
-    @State private var fill = false
+    @State private var aspectMode = 0
     @State private var fullscreen = false
+    @State private var showLyrics = false
+    @State private var showQueue = false
     @State private var gestureText = ""
     @State private var hideTask: Task<Void, Never>?
 
@@ -771,25 +791,22 @@ struct MediaPlayerView: View {
     }
 
     private var isVideo: Bool { controller.currentItem?.isVideo ?? queue.indices.contains(startIndex) && queue[startIndex].isVideo }
-    private var displayTitle: String { controller.title.isEmpty ? (controller.currentItem?.title ?? "") : controller.title }
+    private var displayTitle: String {
+        let raw = controller.currentItem?.title ?? controller.title
+        return (raw as NSString).deletingPathExtension
+    }
+    private var accent: Color { Color(red: 0.72, green: 0.87, blue: 0.72) }
 
     var body: some View {
         ZStack {
-            (isVideo ? Color.black : Theme.background).ignoresSafeArea()
+            Color.black.ignoresSafeArea()
             if isVideo {
                 videoBody
             } else {
                 audioBody
             }
             if controller.isBuffering && !controller.isPlaying && controller.error.isEmpty {
-                VStack(spacing: 12) {
-                    ProgressView().tint(Theme.sage).controlSize(.large)
-                    Text("Streaming…")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(Theme.softText)
-                }
-                .padding(18)
-                .background(Theme.raisedCard.opacity(0.92), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                ProgressView().tint(.white).controlSize(.large)
             }
             if !gestureText.isEmpty {
                 Text(gestureText)
@@ -806,31 +823,41 @@ struct MediaPlayerView: View {
                         .foregroundColor(Theme.rose)
                     Text(controller.error)
                         .font(.subheadline)
-                        .foregroundColor(Theme.text)
+                        .foregroundColor(.white)
                         .multilineTextAlignment(.center)
                 }
                 .padding(20)
-                .background(Theme.raisedCard.opacity(0.96), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .padding(.horizontal, 28)
             }
+        }
+        .sheet(isPresented: $showQueue) {
+            queueSheet
         }
         .onAppear {
             if !sessionOnly {
                 controller.setQueue(queue, startAt: startIndex)
             }
+            if isVideo {
+                fullscreen = true
+                setOrientation(.landscape)
+            }
             scheduleHide()
         }
         .onDisappear {
             hideTask?.cancel()
-            if fullscreen {
-                setOrientation(.portrait)
+            if isVideo {
+                setOrientation(.all)
             }
         }
         .onChange(of: controller.current) { value in
             if !scrubbing { scrubValue = value }
         }
         .statusBarHidden(isVideo && !showControls)
+        .persistentSystemOverlays(isVideo && !showControls ? .hidden : .automatic)
     }
+
+    // MARK: - VyseTV-style video player
 
     private var videoBody: some View {
         GeometryReader { geo in
@@ -842,20 +869,151 @@ struct MediaPlayerView: View {
                     .contentShape(Rectangle())
                     .gesture(videoGestures(size: geo.size))
                 if showControls || locked {
-                    VStack {
-                        topBar
+                    VStack(spacing: 0) {
+                        videoTopBar
                         Spacer()
                         if !locked {
-                            mediaControls
-                                .padding(.horizontal, Theme.screenPadding)
-                                .padding(.bottom, 18)
+                            videoCenterControls
+                            Spacer()
+                            videoBottomBar
+                        } else {
+                            Spacer()
                         }
                     }
+                    .background(
+                        LinearGradient(
+                            colors: [.black.opacity(0.72), .clear, .clear, .black.opacity(0.78)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .allowsHitTesting(false)
+                    )
                     .transition(.opacity)
                 }
             }
         }
         .ignoresSafeArea()
+    }
+
+    private var videoTopBar: some View {
+        HStack(spacing: 14) {
+            Button {
+                controller.isExpanded = false
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.title3.weight(.semibold))
+                    .frame(width: 42, height: 42)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(displayTitle)
+                    .font(.headline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(controller.currentItem?.title ?? "")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.65))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if !locked {
+                trackMenu
+                speedMenu
+            }
+            Button {
+                locked.toggle()
+                showControls = true
+                scheduleHide()
+            } label: {
+                Image(systemName: locked ? "lock.fill" : "lock.open")
+                    .frame(width: 42, height: 42)
+            }
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 18)
+        .padding(.top, 8)
+    }
+
+    private var videoCenterControls: some View {
+        HStack(spacing: 54) {
+            Button { controller.skip(-10); flashGesture("-10s"); scheduleHide() } label: {
+                Image(systemName: "gobackward.10")
+                    .font(.system(size: 38, weight: .medium))
+            }
+            Button { controller.toggle(); scheduleHide() } label: {
+                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 34, weight: .bold))
+                    .foregroundColor(.black)
+                    .frame(width: 76, height: 76)
+                    .background(Color.white.opacity(0.94), in: Circle())
+            }
+            Button { controller.skip(10); flashGesture("+10s"); scheduleHide() } label: {
+                Image(systemName: "goforward.10")
+                    .font(.system(size: 38, weight: .medium))
+            }
+        }
+        .foregroundColor(.white)
+        .shadow(color: .black.opacity(0.45), radius: 10)
+    }
+
+    private var videoBottomBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 12) {
+                Text(timeText(scrubbing ? scrubValue : controller.current))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                Slider(
+                    value: $scrubValue,
+                    in: 0...max(1, controller.duration),
+                    onEditingChanged: { editing in
+                        scrubbing = editing
+                        if !editing { controller.seek(to: scrubValue) }
+                        scheduleHide()
+                    }
+                )
+                .tint(.white)
+                Text("-\(timeText(max(0, controller.duration - (scrubbing ? scrubValue : controller.current))))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.white.opacity(0.75))
+            }
+            HStack(spacing: 8) {
+                videoTool("backward.end.fill", enabled: controller.canPrevious) { controller.previous() }
+                videoTool("forward.end.fill", enabled: controller.canNext) { controller.next() }
+                Spacer()
+                videoTool(aspectMode == 0 ? "rectangle.arrowtriangle.2.outward" : "rectangle.arrowtriangle.2.inward") {
+                    aspectMode = (aspectMode + 1) % 3
+                    controller.setAspectMode(aspectMode)
+                    flashGesture(["Fit", "Fill", "Stretch"][aspectMode])
+                    scheduleHide()
+                }
+                videoTool(fullscreen ? "iphone" : "rectangle.landscape.rotate") {
+                    fullscreen.toggle()
+                    setOrientation(fullscreen ? .landscape : .portrait)
+                    scheduleHide()
+                }
+                Button(role: .destructive) {
+                    controller.close()
+                    dismiss()
+                } label: {
+                    Image(systemName: "stop.circle")
+                        .font(.title3)
+                        .frame(width: 44, height: 40)
+                }
+            }
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 22)
+        .padding(.bottom, 12)
+    }
+
+    private func videoTool(_ icon: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.title3)
+                .frame(width: 44, height: 40)
+        }
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
     }
 
     private func videoGestures(size: CGSize) -> some Gesture {
@@ -891,61 +1049,262 @@ struct MediaPlayerView: View {
         return doubleTap.exclusively(before: singleTap).simultaneously(with: drag)
     }
 
-    private var topBar: some View {
-        HStack(spacing: 10) {
-            Button {
-                controller.isExpanded = false
-                dismiss()
-            } label: {
-                Image(systemName: "chevron.down")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 40, height: 40)
-                    .background(Color.black.opacity(0.45), in: Circle())
-            }
-            Text(displayTitle)
-                .font(.subheadline.weight(.semibold))
+    // MARK: - Mornye Material music player
+
+    private var audioBody: some View {
+        ZStack {
+            materialBackdrop
+            VStack(spacing: 0) {
+                HStack {
+                    Button {
+                        controller.isExpanded = false
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.title3.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                    }
+                    Spacer()
+                    Text("Now playing")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                    Spacer()
+                    Menu {
+                        Button { showQueue = true } label: { Label("Queue", systemImage: "list.bullet") }
+                        Button(role: .destructive) {
+                            controller.close()
+                            dismiss()
+                        } label: { Label("Stop", systemImage: "stop.circle") }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.title3.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                    }
+                }
                 .foregroundColor(.white)
-                .lineLimit(1)
-                .truncationMode(.middle)
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+
+                if showLyrics {
+                    SyncedLyricsView(option: controller.currentItem?.lyrics.first)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Spacer(minLength: 12)
+                    artworkView
+                    Spacer(minLength: 18)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(displayTitle)
+                        .font(.title2.weight(.bold))
+                        .foregroundColor(.white)
+                        .lineLimit(2)
+                    Text(controller.artist.isEmpty ? "Unknown artist" : controller.artist)
+                        .font(.headline)
+                        .foregroundColor(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if !locked {
-                trackMenu
-                Button {
-                    fill.toggle()
-                    controller.setAspectFill(fill)
-                    flashGesture(fill ? "Fill" : "Fit")
-                    scheduleHide()
-                } label: {
-                    Image(systemName: fill ? "rectangle.arrowtriangle.2.inward" : "rectangle.arrowtriangle.2.outward")
-                        .foregroundColor(.white)
-                        .frame(width: 40, height: 40)
-                        .background(Color.black.opacity(0.45), in: Circle())
+                .padding(.horizontal, 28)
+
+                materialSeek
+                    .padding(.horizontal, 28)
+                    .padding(.top, 18)
+
+                materialTransport
+                    .padding(.horizontal, 24)
+                    .padding(.top, 8)
+
+                HStack(spacing: 0) {
+                    footerButton(showLyrics ? "photo" : "quote.bubble", active: showLyrics) {
+                        withAnimation(.easeInOut(duration: 0.25)) { showLyrics.toggle() }
+                    }
+                    footerButton("list.bullet") { showQueue = true }
+                    speedMenu
+                        .frame(maxWidth: .infinity)
+                    footerButton("stop.circle") {
+                        controller.close()
+                        dismiss()
+                    }
                 }
-                Button {
-                    fullscreen.toggle()
-                    setOrientation(fullscreen ? .landscape : .portrait)
-                    scheduleHide()
-                } label: {
-                    Image(systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                        .foregroundColor(.white)
-                        .frame(width: 40, height: 40)
-                        .background(Color.black.opacity(0.45), in: Circle())
-                }
-            }
-            Button {
-                locked.toggle()
-                showControls = true
-                scheduleHide()
-            } label: {
-                Image(systemName: locked ? "lock.fill" : "lock.open.fill")
-                    .foregroundColor(.white)
-                    .frame(width: 40, height: 40)
-                    .background(Color.black.opacity(0.45), in: Circle())
+                .foregroundColor(.white.opacity(0.85))
+                .padding(.horizontal, 24)
+                .padding(.top, 14)
+                .padding(.bottom, 18)
             }
         }
-        .padding(.horizontal, Theme.screenPadding)
-        .padding(.top, 10)
+        .ignoresSafeArea(edges: .bottom)
+    }
+
+    private var materialBackdrop: some View {
+        ZStack {
+            Color(red: 0.07, green: 0.09, blue: 0.08).ignoresSafeArea()
+            if let artwork = controller.artwork {
+                Image(uiImage: artwork)
+                    .resizable()
+                    .scaledToFill()
+                    .ignoresSafeArea()
+                    .blur(radius: 55)
+                    .opacity(0.55)
+            }
+            LinearGradient(
+                colors: [.black.opacity(0.25), .black.opacity(0.72)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+        }
+    }
+
+    private var artworkView: some View {
+        GeometryReader { geo in
+            let size = min(geo.size.width - 56, geo.size.height)
+            ZStack {
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .fill(Color.white.opacity(0.10))
+                if let artwork = controller.artwork {
+                    Image(uiImage: artwork)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 84, weight: .semibold))
+                        .foregroundColor(accent)
+                }
+            }
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .shadow(color: .black.opacity(0.45), radius: 28, y: 14)
+            .scaleEffect(controller.isPlaying ? 1 : 0.94)
+            .animation(.spring(response: 0.45, dampingFraction: 0.82), value: controller.isPlaying)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxHeight: 390)
+    }
+
+    private var materialSeek: some View {
+        VStack(spacing: 6) {
+            Slider(
+                value: $scrubValue,
+                in: 0...max(1, controller.duration),
+                onEditingChanged: { editing in
+                    scrubbing = editing
+                    if !editing { controller.seek(to: scrubValue) }
+                }
+            )
+            .tint(accent)
+            HStack {
+                Text(timeText(scrubbing ? scrubValue : controller.current))
+                Spacer()
+                Text(timeText(controller.duration))
+            }
+            .font(.caption.monospacedDigit().weight(.semibold))
+            .foregroundColor(.white.opacity(0.72))
+        }
+    }
+
+    private var materialTransport: some View {
+        HStack(spacing: 0) {
+            Button { controller.shuffle.toggle() } label: {
+                Image(systemName: "shuffle")
+                    .font(.title3.weight(.semibold))
+                    .foregroundColor(controller.shuffle ? accent : .white.opacity(0.72))
+                    .frame(maxWidth: .infinity)
+            }
+            Button(action: controller.previous) {
+                Image(systemName: "backward.end.fill")
+                    .font(.system(size: 34))
+                    .frame(maxWidth: .infinity)
+            }
+            .disabled(!controller.canPrevious)
+            Button { controller.toggle() } label: {
+                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 34, weight: .bold))
+                    .foregroundColor(Color(red: 0.10, green: 0.16, blue: 0.11))
+                    .frame(width: 82, height: 82)
+                    .background(accent, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            }
+            .frame(maxWidth: .infinity)
+            Button(action: controller.next) {
+                Image(systemName: "forward.end.fill")
+                    .font(.system(size: 34))
+                    .frame(maxWidth: .infinity)
+            }
+            .disabled(!controller.canNext)
+            Button {
+                controller.repeatMode = controller.repeatMode == .off ? .all : controller.repeatMode == .all ? .one : .off
+            } label: {
+                Image(systemName: controller.repeatMode == .one ? "repeat.1" : "repeat")
+                    .font(.title3.weight(.semibold))
+                    .foregroundColor(controller.repeatMode == .off ? .white.opacity(0.72) : accent)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .foregroundColor(.white)
+    }
+
+    private func footerButton(_ icon: String, active: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.title3)
+                .foregroundColor(active ? accent : .white.opacity(0.85))
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+    }
+
+    private var queueSheet: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(controller.queue.enumerated()), id: \.element.id) { index, item in
+                    Button {
+                        controller.playQueueItem(at: index)
+                        showQueue = false
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: index == controller.queueIndex ? "speaker.wave.2.fill" : item.isVideo ? "play.rectangle" : "music.note")
+                                .foregroundColor(index == controller.queueIndex ? accent : .secondary)
+                                .frame(width: 28)
+                            Text((item.title as NSString).deletingPathExtension)
+                                .lineLimit(1)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if !item.lyrics.isEmpty {
+                                Image(systemName: "quote.bubble")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Queue")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showQueue = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    // MARK: - Shared menus and helpers
+
+    private var speedMenu: some View {
+        Menu {
+            ForEach([Float(0.75), 1, 1.25, 1.5, 2], id: \.self) { value in
+                Button {
+                    controller.setRate(value)
+                    scheduleHide()
+                } label: {
+                    Label(value == 1 ? "Normal speed" : "\(String(format: "%g", value))×",
+                          systemImage: controller.rate == value ? "checkmark" : "speedometer")
+                }
+            }
+        } label: {
+            Text(controller.rate == 1 ? "1×" : "\(String(format: "%g", controller.rate))×")
+                .font(.subheadline.weight(.bold))
+                .foregroundColor(.white)
+                .frame(minWidth: 44, minHeight: 42)
+        }
     }
 
     private var trackMenu: some View {
@@ -1012,170 +1371,10 @@ struct MediaPlayerView: View {
             }
         } label: {
             Image(systemName: "captions.bubble")
+                .font(.title3)
                 .foregroundColor(.white)
-                .frame(width: 40, height: 40)
-                .background(Color.black.opacity(0.45), in: Circle())
+                .frame(width: 42, height: 42)
         }
-    }
-
-    private var audioBody: some View {
-        ScrollView {
-            VStack(spacing: 22) {
-                HStack {
-                    Button {
-                        controller.isExpanded = false
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(Theme.text)
-                            .frame(width: 40, height: 40)
-                            .background(Theme.raisedCard, in: Circle())
-                    }
-                    Spacer()
-                    trackMenu
-                        .foregroundColor(Theme.text)
-                }
-                .padding(.horizontal, Theme.screenPadding)
-                .padding(.top, 8)
-                ZStack {
-                    RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .fill(Theme.raisedCard)
-                    if let artwork = controller.artwork {
-                        Image(uiImage: artwork)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        Image(systemName: "music.note")
-                            .font(.system(size: 72, weight: .semibold))
-                            .foregroundColor(Theme.sage)
-                    }
-                }
-                .frame(width: 260, height: 260)
-                .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .strokeBorder(Theme.outline, lineWidth: 1)
-                )
-                VStack(spacing: 6) {
-                    Text(displayTitle)
-                        .font(.title3.weight(.semibold))
-                        .foregroundColor(Theme.text)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(3)
-                    if !controller.artist.isEmpty {
-                        Text(controller.artist)
-                            .font(.subheadline)
-                            .foregroundColor(Theme.softText)
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, 24)
-                mediaControls
-                    .padding(.horizontal, Theme.screenPadding)
-                Spacer(minLength: 28)
-            }
-            .frame(maxWidth: .infinity)
-        }
-    }
-
-    private var mediaControls: some View {
-        VStack(spacing: 14) {
-            VStack(spacing: 6) {
-                Slider(
-                    value: $scrubValue,
-                    in: 0...max(1, controller.duration),
-                    onEditingChanged: { editing in
-                        scrubbing = editing
-                        if !editing { controller.seek(to: scrubValue) }
-                        scheduleHide()
-                    }
-                )
-                .tint(Theme.sage)
-                HStack {
-                    Text(timeText(scrubbing ? scrubValue : controller.current))
-                    Spacer()
-                    Text(timeText(controller.duration))
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundColor(isVideo ? .white.opacity(0.85) : Theme.softText)
-            }
-            HStack(spacing: 20) {
-                Button {
-                    controller.shuffle.toggle()
-                    scheduleHide()
-                } label: {
-                    Image(systemName: "shuffle")
-                        .foregroundColor(controller.shuffle ? Theme.sage : (isVideo ? .white : Theme.softText))
-                }
-                Button(action: controller.previous) {
-                    Image(systemName: "backward.end.fill").font(.title3)
-                }
-                .disabled(!controller.canPrevious)
-                Button { controller.skip(-10); scheduleHide() } label: {
-                    Image(systemName: "gobackward.10").font(.title2)
-                }
-                Button { controller.toggle(); scheduleHide() } label: {
-                    Image(systemName: controller.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 62))
-                        .foregroundColor(Theme.sage)
-                }
-                .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
-                Button { controller.skip(10); scheduleHide() } label: {
-                    Image(systemName: "goforward.10").font(.title2)
-                }
-                Button(action: controller.next) {
-                    Image(systemName: "forward.end.fill").font(.title3)
-                }
-                .disabled(!controller.canNext)
-                Button {
-                    controller.repeatMode = controller.repeatMode == .off ? .all : controller.repeatMode == .all ? .one : .off
-                    scheduleHide()
-                } label: {
-                    Image(systemName: controller.repeatMode == .one ? "repeat.1" : "repeat")
-                        .foregroundColor(controller.repeatMode == .off ? (isVideo ? .white : Theme.softText) : Theme.sage)
-                }
-            }
-            .foregroundColor(isVideo ? .white : Theme.text)
-            HStack(spacing: 12) {
-                Menu {
-                    ForEach([Float(0.75), 1, 1.25, 1.5, 2], id: \.self) { value in
-                        Button {
-                            controller.setRate(value)
-                        } label: {
-                            Label(value == 1 ? "Normal speed" : "\(String(format: "%g", value))×",
-                                  systemImage: controller.rate == value ? "checkmark" : "speedometer")
-                        }
-                    }
-                } label: {
-                    Label(controller.rate == 1 ? "1×" : "\(String(format: "%g", controller.rate))×", systemImage: "speedometer")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .frame(height: 32)
-                        .background(isVideo ? Color.black.opacity(0.45) : Theme.raisedCard, in: Capsule())
-                }
-                if !controller.queue.isEmpty {
-                    Text("\(controller.queueIndex + 1) of \(controller.queue.count)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(isVideo ? .white.opacity(0.85) : Theme.softText)
-                }
-                Spacer()
-                Button(role: .destructive) {
-                    controller.close()
-                    dismiss()
-                } label: {
-                    Label("Stop", systemImage: "stop.circle")
-                        .font(.caption.weight(.semibold))
-                }
-            }
-            .foregroundColor(isVideo ? .white : Theme.softText)
-        }
-        .padding(16)
-        .background((isVideo ? Color.black.opacity(0.55) : Theme.card.opacity(0.96)), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(isVideo ? Color.white.opacity(0.18) : Theme.outline, lineWidth: 1)
-        )
     }
 
     private func scheduleHide() {
