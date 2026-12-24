@@ -1324,7 +1324,7 @@ extension UIImage {
     private func renderAverageRGBA() -> [UInt8]? {
         guard let input = CIImage(image: self) else { return nil }
         let extent = input.extent
-        guard !extent.isEmpty, extent.isFinite else { return nil }
+        guard !extent.isEmpty, !extent.isNull, !extent.isInfinite else { return nil }
         guard let filter = CIFilter(name: "CIAreaAverage", parameters: [
             kCIInputImageKey: input,
             kCIInputExtentKey: CIVector(cgRect: extent)
