@@ -1,22 +1,302 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Design System
+// MARK: - VyseTV Theme Presets & Store
+
+struct VyseThemePreset: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let subtitle: String
+    let accentHex: UInt
+    let hazeHex: UInt
+    let accentHotHex: UInt?
+
+    var accent: Color { Color(hex: accentHex) }
+    var haze: Color { Color(hex: hazeHex) }
+    var accentUI: UIColor { UIColor(hex: accentHex) }
+    var hazeUI: UIColor { UIColor(hex: hazeHex) }
+
+    /// Matches VyseColors.deeper(): shifts hue -10° and lightness -0.08 (or #FF6A00 for Vyse).
+    var deeperAccent: Color {
+        if let hot = accentHotHex { return Color(hex: hot) }
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        accentUI.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        let shiftedHue = (h - (10.0 / 360.0)).truncatingRemainder(dividingBy: 1.0)
+        let normalizedHue = shiftedHue < 0 ? shiftedHue + 1.0 : shiftedHue
+        return Color(hue: Double(normalizedHue), saturation: min(1, Double(s) * 1.05), brightness: max(0.18, Double(b) - 0.12))
+    }
+
+    static let all: [VyseThemePreset] = [
+        VyseThemePreset(id: "vyse",    name: "Vyse",    subtitle: "Amber light, violet haze",    accentHex: 0xFFA53A, hazeHex: 0x7A5CFF, accentHotHex: 0xFF6A00),
+        VyseThemePreset(id: "crimson", name: "Crimson", subtitle: "Low red glow, like a cinema", accentHex: 0xE5383B, hazeHex: 0xE5383B, accentHotHex: nil),
+        VyseThemePreset(id: "abyss",   name: "Abyss",   subtitle: "Deep navy, blue haze",        accentHex: 0x3B82F6, hazeHex: 0x3B82F6, accentHotHex: nil),
+        VyseThemePreset(id: "amber",   name: "Amber",   subtitle: "Warm gold undertones",        accentHex: 0xF59E0B, hazeHex: 0xF59E0B, accentHotHex: nil),
+        VyseThemePreset(id: "bloom",   name: "Bloom",   subtitle: "Dark rose, soft pink light",  accentHex: 0xEC4899, hazeHex: 0xEC4899, accentHotHex: nil),
+        VyseThemePreset(id: "canopy",  name: "Canopy",  subtitle: "Emerald mist",                accentHex: 0x10B981, hazeHex: 0x10B981, accentHotHex: nil),
+        VyseThemePreset(id: "glacier", name: "Glacier", subtitle: "Steel blue, cyan frost",      accentHex: 0x06B6D4, hazeHex: 0x06B6D4, accentHotHex: nil),
+        VyseThemePreset(id: "violet",  name: "Violet",  subtitle: "Purple dusk",                 accentHex: 0x8B5CF6, hazeHex: 0x8B5CF6, accentHotHex: nil)
+    ]
+
+    static func preset(for id: String) -> VyseThemePreset {
+        all.first(where: { $0.id == id }) ?? all[0]
+    }
+}
+
+final class ThemeStore: ObservableObject {
+    static let shared = ThemeStore()
+    static let scaleSteps: [Int] = [75, 85, 100, 115, 130]
+
+    @Published var selectedId: String {
+        didSet {
+            UserDefaults.standard.set(selectedId, forKey: "vyseThemeId")
+            applyGlobalBarAppearance()
+        }
+    }
+
+    @Published var uiScalePercent: Int {
+        didSet {
+            UserDefaults.standard.set(uiScalePercent, forKey: "uiScalePercent")
+        }
+    }
+
+    var current: VyseThemePreset { VyseThemePreset.preset(for: selectedId) }
+
+    var dynamicTypeSize: DynamicTypeSize {
+        switch uiScalePercent {
+        case ...75: return .xSmall
+        case 76...90: return .small
+        case 91...107: return .large
+        case 108...122: return .xLarge
+        default: return .xxLarge
+        }
+    }
+
+    var darkBgHexString: String { "#07080F" }
+    var darkCardHexString: String { "#0E1020" }
+
+    private init() {
+        self.selectedId = UserDefaults.standard.string(forKey: "vyseThemeId") ?? "vyse"
+        let savedScale = UserDefaults.standard.integer(forKey: "uiScalePercent")
+        self.uiScalePercent = Self.scaleSteps.contains(savedScale) ? savedScale : 100
+    }
+
+    func select(_ preset: VyseThemePreset) {
+        guard preset.id != selectedId else { return }
+        Theme.haptic(.light)
+        selectedId = preset.id
+    }
+
+    func setScale(_ percent: Int) {
+        guard Self.scaleSteps.contains(percent), percent != uiScalePercent else { return }
+        Theme.haptic(.light)
+        uiScalePercent = percent
+    }
+
+    func applyGlobalBarAppearance() {
+        let nav = UINavigationBarAppearance()
+        nav.configureWithTransparentBackground()
+        let titleColor = UIColor { t in
+            t.userInterfaceStyle == .dark ? UIColor(hex: 0xF5F6FA) : UIColor(hex: 0x161824)
+        }
+        let serifDesc = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle).withDesign(.serif)
+            ?? UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle)
+        nav.largeTitleTextAttributes = [
+            .font: UIFont(descriptor: serifDesc, size: 34),
+            .foregroundColor: titleColor
+        ]
+        nav.titleTextAttributes = [.foregroundColor: titleColor]
+        UINavigationBar.appearance().standardAppearance = nav
+        UINavigationBar.appearance().scrollEdgeAppearance = nav
+
+        let tabBar = UITabBarAppearance()
+        tabBar.configureWithOpaqueBackground()
+        tabBar.backgroundColor = UIColor { t in
+            t.userInterfaceStyle == .dark
+                ? UIColor(hex: 0x07080F).withAlphaComponent(0.96)
+                : UIColor(hex: 0xF5F6FA).withAlphaComponent(0.96)
+        }
+        let accent = current.accentUI
+        tabBar.stackedLayoutAppearance.selected.iconColor = accent
+        tabBar.stackedLayoutAppearance.selected.titleTextAttributes = [.foregroundColor: accent]
+        tabBar.inlineLayoutAppearance.selected.iconColor = accent
+        tabBar.inlineLayoutAppearance.selected.titleTextAttributes = [.foregroundColor: accent]
+        tabBar.compactInlineLayoutAppearance.selected.iconColor = accent
+        tabBar.compactInlineLayoutAppearance.selected.titleTextAttributes = [.foregroundColor: accent]
+        UITabBar.appearance().standardAppearance = tabBar
+        UITabBar.appearance().scrollEdgeAppearance = tabBar
+    }
+}
+
+extension Color {
+    init(hex: UInt, alpha: Double = 1.0) {
+        self.init(
+            red: Double((hex >> 16) & 0xFF) / 255.0,
+            green: Double((hex >> 8) & 0xFF) / 255.0,
+            blue: Double(hex & 0xFF) / 255.0,
+            opacity: alpha
+        )
+    }
+}
+
+extension UIColor {
+    convenience init(hex: UInt, alpha: CGFloat = 1.0) {
+        self.init(
+            red: CGFloat((hex >> 16) & 0xFF) / 255.0,
+            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(hex & 0xFF) / 255.0,
+            alpha: alpha
+        )
+    }
+}
+
+// MARK: - Vyse Ambient Haze Background
+
+struct VyseAmbientBackground: View {
+    @ObservedObject private var store = ThemeStore.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            Theme.background
+            if colorScheme == .dark {
+                RadialGradient(
+                    colors: [
+                        store.current.haze.opacity(0.24),
+                        store.current.haze.opacity(0.08),
+                        Color.clear
+                    ],
+                    center: UnitPoint(x: 0.5, y: 0.02),
+                    startRadius: 10,
+                    endRadius: 420
+                )
+            }
+        }
+        .ignoresSafeArea()
+    }
+}
+
+// MARK: - VyseTV Scale & Theme Picker Components
+
+struct VyseScalePickerView: View {
+    @ObservedObject private var store = ThemeStore.shared
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(ThemeStore.scaleSteps, id: \.self) { step in
+                let selected = store.uiScalePercent == step
+                Button {
+                    store.setScale(step)
+                } label: {
+                    Text("\(step)%")
+                        .font(.subheadline.weight(selected ? .semibold : .medium))
+                        .foregroundColor(selected ? Theme.text : Theme.softText)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(
+                            selected ? Theme.raisedCard : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Theme.outline, lineWidth: 1)
+        )
+    }
+}
+
+struct VyseThemePickerView: View {
+    @ObservedObject private var store = ThemeStore.shared
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ForEach(VyseThemePreset.all) { preset in
+                let selected = store.selectedId == preset.id
+                Button {
+                    store.select(preset)
+                } label: {
+                    HStack(spacing: 16) {
+                        ZStack {
+                            Circle()
+                                .fill(
+                                    AngularGradient(
+                                        gradient: Gradient(colors: [
+                                            Color.black.opacity(0.85),
+                                            preset.accent,
+                                            preset.deeperAccent,
+                                            Color.white.opacity(0.55),
+                                            preset.accent.opacity(0.9),
+                                            Color.black.opacity(0.85)
+                                        ]),
+                                        center: .center,
+                                        angle: .degrees(-25)
+                                    )
+                                )
+                                .frame(width: 40, height: 40)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(Color.white.opacity(selected ? 0.38 : 0.16), lineWidth: 1)
+                                )
+                            if selected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .shadow(color: .black.opacity(0.45), radius: 3)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(preset.name)
+                                .font(.headline.weight(.semibold))
+                                .foregroundColor(Theme.text)
+                            Text(preset.subtitle)
+                                .font(.subheadline)
+                                .foregroundColor(Theme.softText)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .background(
+                        selected ? Theme.raisedCard : Theme.card,
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(selected ? preset.accent : Theme.outline, lineWidth: selected ? 1.75 : 1)
+                    )
+                    .shadow(color: selected ? preset.accent.opacity(0.32) : .clear, radius: 14, y: 2)
+                }
+                .buttonStyle(PressableCardStyle())
+            }
+        }
+    }
+}
+
+// MARK: - Design System (Backwards-Compatible Theme Facade)
 
 enum Theme {
-    // Dynamic palette: warm green-black dark (default), warm cream light
-    static let background = color(light: 0xF5F1E8, dark: 0x1B211D)
-    static let card       = color(light: 0xFFFFFF, dark: 0x252C27)
-    static let raisedCard = color(light: 0xECE7DB, dark: 0x2E3630)
-    static let outline    = color(light: 0xDCD6C8, dark: 0x3A433C)
-    static let text       = color(light: 0x242A25, dark: 0xEDE8DD)
-    static let softText   = color(light: 0x6A726B, dark: 0x9AA39B)
+    // VyseTV dark obsidian-navy base (#07080F / #0E1020 / #171A2E) + clean light mode
+    static var background: Color { color(light: 0xF5F6FA, dark: 0x07080F) }
+    static var card: Color       { color(light: 0xFFFFFF, dark: 0x0E1020) }
+    static var raisedCard: Color { color(light: 0xECEEF5, dark: 0x171A2E) }
+    static var outline: Color    { color(light: 0xD9DDE8, dark: 0x252A42) }
+    static var text: Color       { color(light: 0x161824, dark: 0xF5F6FA) }
+    static var softText: Color   { color(light: 0x626880, dark: 0x9CA3BD) }
 
-    static let sage   = color(light: 0x5B7458, dark: 0xA3BC9C)
-    static let peach  = color(light: 0xC47759, dark: 0xE5AD8E)
-    static let rose   = color(light: 0xB36555, dark: 0xC98B7A)
-    static let sky    = color(light: 0x5B7E96, dark: 0x8FAFC4)
-    static let butter = color(light: 0xB5964E, dark: 0xD9C28A)
+    // Primary accent dynamically tracks the active VyseTV theme preset
+    static var accent: Color     { ThemeStore.shared.current.accent }
+    static var accentHot: Color  { ThemeStore.shared.current.deeperAccent }
+    static var haze: Color       { ThemeStore.shared.current.haze }
+    static var sage: Color       { ThemeStore.shared.current.accent }
+
+    static let peach  = color(light: 0xD97706, dark: 0xFFA53A)
+    static let rose   = color(light: 0xDC2626, dark: 0xFF6B5B)
+    static let sky    = color(light: 0x2563EB, dark: 0x3B82F6)
+    static let butter = color(light: 0xCA8A04, dark: 0xF59E0B)
 
     // Radii & spacing
     static let cardRadius: CGFloat = 18
@@ -28,12 +308,7 @@ enum Theme {
     static func color(light: UInt, dark: UInt) -> Color {
         Color(UIColor { t in
             let h = t.userInterfaceStyle == .dark ? dark : light
-            return UIColor(
-                red: CGFloat((h >> 16) & 0xFF) / 255,
-                green: CGFloat((h >> 8) & 0xFF) / 255,
-                blue: CGFloat(h & 0xFF) / 255,
-                alpha: 1
-            )
+            return UIColor(hex: h)
         })
     }
 
@@ -66,17 +341,17 @@ enum Theme {
     }
 
     static func folderColor(for name: String) -> Color {
-        let palette: [Color] = [sage, sky, butter, peach, rose]
+        let palette: [Color] = [accent, sky, butter, peach, rose]
         let idx = Int(stableHash(name.lowercased()) % UInt64(palette.count))
         return palette[idx]
     }
 }
 
-// Compatibility aliases for Viewer.swift until Stage B updates it
-let paper = Theme.background
-let card = Theme.card
-let sage = Theme.sage
-let peach = Theme.peach
+// Compatibility aliases
+var paper: Color { Theme.background }
+var card: Color { Theme.card }
+var sage: Color { Theme.sage }
+var peach: Color { Theme.peach }
 
 // MARK: - Formatting & File Kind
 
@@ -173,11 +448,11 @@ struct Chip: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .frame(minHeight: 36)
-            .foregroundColor(selected ? Color(UIColor(red: 0.11, green: 0.13, blue: 0.11, alpha: 1)) : Theme.text)
-            .background(selected ? Theme.sage : Theme.card, in: Capsule())
+            .foregroundColor(selected ? Color.black : Theme.text)
+            .background(selected ? Theme.accent : Theme.card, in: Capsule())
             .overlay(
                 Capsule()
-                    .strokeBorder(selected ? Theme.sage : Theme.outline, lineWidth: 1)
+                    .strokeBorder(selected ? Theme.accent : Theme.outline, lineWidth: 1)
             )
         }
         .buttonStyle(PressableCardStyle())
@@ -192,24 +467,20 @@ struct FolderIcon: View {
     var body: some View {
         let base = Theme.folderColor(for: name)
         ZStack(alignment: .bottom) {
-            // Back tab
             RoundedRectangle(cornerRadius: size * 0.14, style: .continuous)
                 .fill(base.opacity(0.68))
                 .frame(width: size * 0.44, height: size * 0.22)
                 .offset(x: -size * 0.22, y: -size * 0.56)
 
-            // Back plate
             RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
                 .fill(base.opacity(0.75))
                 .frame(width: size, height: size * 0.72)
 
-            // Peeking paper sheet
             RoundedRectangle(cornerRadius: size * 0.08, style: .continuous)
                 .fill(Theme.text.opacity(0.92))
                 .frame(width: size * 0.76, height: size * 0.46)
                 .offset(y: -size * 0.20)
 
-            // Front flap
             RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
                 .fill(base)
                 .frame(width: size, height: size * 0.58)
@@ -240,11 +511,11 @@ struct FileBadge: View {
         case "mp4", "mov", "m4v", "3gp", "3gpp", "mkv", "webm", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "ogv", "divx", "vob", "rm", "rmvb", "asf", "f4v":
             return ("play.rectangle.fill", Theme.peach)
         case "mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac", "ogg", "oga", "opus", "wma", "mka", "ape", "mp2", "amr", "awb", "dts", "ac3", "eac3", "m4b", "aax":
-            return ("music.note", Theme.sage)
+            return ("music.note", Theme.accent)
         case "zip", "rar", "7z", "tar", "gz":
             return ("shippingbox.fill", Theme.peach)
         case "txt", "md", "rtf":
-            return ("doc.text.fill", Theme.sage)
+            return ("doc.text.fill", Theme.accent)
         default:
             return ("doc.fill", Theme.softText)
         }
@@ -290,7 +561,7 @@ struct EmptyState: View {
         VStack(spacing: 14) {
             Image(systemName: icon)
                 .font(.system(size: 38, weight: .light))
-                .foregroundColor(Theme.sage)
+                .foregroundColor(Theme.accent)
                 .frame(width: 72, height: 72)
                 .background(Theme.card, in: Circle())
                 .overlay(Circle().strokeBorder(Theme.outline, lineWidth: 1))
@@ -306,11 +577,11 @@ struct EmptyState: View {
                 Button(action: action) {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundColor(Color(UIColor(red: 0.11, green: 0.13, blue: 0.11, alpha: 1)))
+                        .foregroundColor(.black)
                         .padding(.horizontal, 20)
                         .padding(.vertical, 10)
                         .frame(minHeight: 44)
-                        .background(Theme.sage, in: Capsule())
+                        .background(Theme.accent, in: Capsule())
                 }
                 .buttonStyle(PressableCardStyle())
             }

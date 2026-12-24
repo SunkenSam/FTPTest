@@ -61,7 +61,7 @@ struct BrowseView: View {
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottomTrailing) {
-                Theme.background.ignoresSafeArea()
+                VyseAmbientBackground()
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.cardGap) {
@@ -813,7 +813,7 @@ struct TransfersView: View {
                 .padding(.horizontal, Theme.screenPadding)
                 .padding(.vertical, 12)
             }
-            .background(Theme.background.ignoresSafeArea())
+            .background(VyseAmbientBackground())
             .navigationTitle("Transfers")
             .toolbar {
                 if !doneJobs.isEmpty {
@@ -1015,7 +1015,7 @@ struct OfflineView: View {
                 .padding(.horizontal, Theme.screenPadding)
                 .padding(.vertical, 12)
             }
-            .background(Theme.background.ignoresSafeArea())
+            .background(VyseAmbientBackground())
             .navigationTitle("Offline")
             .onAppear { load() }
             .fullScreenCover(item: $viewing) { entry in
@@ -1182,8 +1182,8 @@ struct SettingsView: View {
                         .softCard()
                     }
 
-                    // Appearance card
-                    VStack(alignment: .leading, spacing: 12) {
+                    // Appearance & VyseTV Theme System
+                    VStack(alignment: .leading, spacing: 14) {
                         Theme.sectionTitle("Appearance")
                         VStack(spacing: 12) {
                             fieldRow(label: "Your name") {
@@ -1192,11 +1192,11 @@ struct SettingsView: View {
                             }
                             Divider().background(Theme.outline)
                             HStack(spacing: 8) {
-                                Text("Theme")
+                                Text("Mode")
                                     .font(.subheadline)
                                     .foregroundColor(Theme.softText)
                                 Spacer()
-                                Picker("Theme", selection: $theme) {
+                                Picker("Mode", selection: $theme) {
                                     Text("Dark").tag(2)
                                     Text("Light").tag(1)
                                     Text("System").tag(0)
@@ -1206,6 +1206,9 @@ struct SettingsView: View {
                             }
                         }
                         .softCard()
+
+                        VyseScalePickerView()
+                        VyseThemePickerView()
                     }
 
                     // Cache card
@@ -1262,7 +1265,7 @@ struct SettingsView: View {
                 .padding(.vertical, 12)
                 .padding(.bottom, 32)
             }
-            .background(Theme.background.ignoresSafeArea())
+            .background(VyseAmbientBackground())
             .navigationTitle("Settings")
         }
     }
@@ -1293,40 +1296,13 @@ struct RouterFilesApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = Model()
     @ObservedObject private var media = MediaController.shared
+    @ObservedObject private var themeStore = ThemeStore.shared
     @StateObject private var store = Store()
     @AppStorage("theme") private var theme = 2
     @State private var tab = 0
 
     init() {
-        let nav = UINavigationBarAppearance()
-        nav.configureWithTransparentBackground()
-        nav.largeTitleTextAttributes = [
-            .font: UIFont(descriptor: UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle).withDesign(.serif) ?? UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle), size: 34),
-            .foregroundColor: UIColor { t in
-                t.userInterfaceStyle == .dark
-                    ? UIColor(red: 0xED/255.0, green: 0xE8/255.0, blue: 0xDD/255.0, alpha: 1)
-                    : UIColor(red: 0x24/255.0, green: 0x2A/255.0, blue: 0x25/255.0, alpha: 1)
-            }
-        ]
-        nav.titleTextAttributes = [
-            .foregroundColor: UIColor { t in
-                t.userInterfaceStyle == .dark
-                    ? UIColor(red: 0xED/255.0, green: 0xE8/255.0, blue: 0xDD/255.0, alpha: 1)
-                    : UIColor(red: 0x24/255.0, green: 0x2A/255.0, blue: 0x25/255.0, alpha: 1)
-            }
-        ]
-        UINavigationBar.appearance().standardAppearance = nav
-        UINavigationBar.appearance().scrollEdgeAppearance = nav
-
-        let tabBar = UITabBarAppearance()
-        tabBar.configureWithOpaqueBackground()
-        tabBar.backgroundColor = UIColor { t in
-            t.userInterfaceStyle == .dark
-                ? UIColor(red: 0x1B/255.0, green: 0x21/255.0, blue: 0x1D/255.0, alpha: 0.96)
-                : UIColor(red: 0xF5/255.0, green: 0xF1/255.0, blue: 0xE8/255.0, alpha: 0.96)
-        }
-        UITabBar.appearance().standardAppearance = tabBar
-        UITabBar.appearance().scrollEdgeAppearance = tabBar
+        ThemeStore.shared.applyGlobalBarAppearance()
     }
 
     var body: some Scene {
@@ -1348,17 +1324,22 @@ struct RouterFilesApp: App {
                     .tabItem { Label("Settings", systemImage: "gearshape") }
                     .tag(4)
             }
-            .overlay(alignment: .bottom) {
+            .safeAreaInset(edge: .bottom) {
                 MiniPlayerView()
-                    .padding(.bottom, 92)
+                    .padding(.bottom, 54)
             }
             .fullScreenCover(isPresented: $media.isExpanded) {
                 MediaPlayerView(queue: media.queue, startIndex: media.queueIndex, sessionOnly: true)
+                    .ignoresSafeArea(.all)
             }
             .environmentObject(model)
             .environmentObject(store)
-            .tint(Theme.sage)
+            .tint(themeStore.current.accent)
+            .dynamicTypeSize(themeStore.dynamicTypeSize)
             .preferredColorScheme(theme == 1 ? .light : theme == 2 ? .dark : nil)
+            .onChange(of: themeStore.selectedId) { _ in
+                themeStore.applyGlobalBarAppearance()
+            }
         }
     }
 }
