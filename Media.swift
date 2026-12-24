@@ -475,17 +475,14 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     func setAspectMode(_ mode: Int) {
         switch mode {
         case 1:
-            vlc.videoAspectRatio = nil
-            vlc.cropGeometry = nil
+            vlc.videoAspectRatio = strdup("")
             vlc.scaleFactor = 1.35
         case 2:
             vlc.scaleFactor = 0
-            vlc.cropGeometry = nil
-            vlc.videoAspectRatio = "39:18"
+            vlc.videoAspectRatio = strdup("39:18")
         default:
             vlc.scaleFactor = 0
-            vlc.cropGeometry = nil
-            vlc.videoAspectRatio = nil
+            vlc.videoAspectRatio = strdup("")
         }
     }
 
