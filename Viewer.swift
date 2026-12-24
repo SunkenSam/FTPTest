@@ -21,12 +21,29 @@ func cacheSize() -> Int64 {
 struct CacheRow: View {
     @State var size: Int64 = 0
     var body: some View {
-        Group {
-            HStack { Text("Cache size"); Spacer(); Text(bytes(size)).foregroundColor(.secondary) }
-            Button("Clear cache", role: .destructive) {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Viewer cache")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(Theme.text)
+                Text(bytes(size))
+                    .font(.caption)
+                    .foregroundColor(Theme.softText)
+            }
+            Spacer()
+            Button {
+                Theme.haptic(.light)
                 try? FileManager.default.removeItem(at: cacheDir)
                 size = cacheSize()
+            } label: {
+                Text("Clear")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(size > 0 ? Theme.rose : Theme.softText)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 36)
+                    .background(Theme.raisedCard, in: Capsule())
             }
+            .disabled(size == 0)
         }
         .onAppear { size = cacheSize() }
     }

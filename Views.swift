@@ -2,33 +2,16 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-func tone(_ light: UInt, _ dark: UInt) -> Color {
-    Color(UIColor { t in
-        let h = t.userInterfaceStyle == .dark ? dark : light
-        return UIColor(red: CGFloat(h >> 16 & 255) / 255, green: CGFloat(h >> 8 & 255) / 255, blue: CGFloat(h & 255) / 255, alpha: 1)
-    })
-}
-let paper = tone(0xF8F5EE, 0x1B211D), card = tone(0xFFFFFF, 0x262D28)
-let sage = tone(0x6F876B, 0xA3BC9C), peach = tone(0xC77F62, 0xE5AD8E)
-
-func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
-
-func icon(_ name: String, _ dir: Bool) -> String {
-    if dir { return "folder.fill" }
-    switch (name as NSString).pathExtension.lowercased() {
-    case "mp3", "m4a", "flac", "wav", "m4b": return "music.note"
-    case "jpg", "jpeg", "png", "heic": return "photo"
-    case "mp4", "mkv", "mov": return "film"
-    case "zip", "rar", "7z", "apk": return "shippingbox"
-    default: return "doc.text"
-    }
-}
+// MARK: - Browse View
 
 struct BrowseView: View {
     @EnvironmentObject var model: Model
-    @AppStorage("grid") private var grid = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("grid") private var grid = true
     @State private var sort = "Name"
     @State private var search = ""
+    @State private var showSearch = false
+    @State private var filter: FileKind = .all
     @State private var selecting = false
     @State private var picked = Set<Item>()
     @State private var doomed: [Item] = []
@@ -39,37 +22,173 @@ struct BrowseView: View {
     @State private var clash: [URL] = []
     @State private var viewing: Item?
 
-    var shown: [Item] {
-        model.items.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }.sorted { a, b in
-            if a.isDir != b.isDir { return a.isDir }
-            if sort == "Size" { return a.size > b.size }
-            if sort == "Date" { return a.date > b.date }
-            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+    private var browseFilters: [FileKind] { [.all, .folders, .docs, .images, .notes] }
+
+    private var shown: [Item] {
+        model.items
+            .filter { item in
+                let matchesSearch = search.isEmpty || item.name.localizedCaseInsensitiveContains(search)
+                let matchesFilter = FileKind.matches(name: item.name, isDir: item.isDir, filter: filter)
+                return matchesSearch && matchesFilter
+            }
+            .sorted { a, b in
+                if a.isDir != b.isDir { return a.isDir }
+                if sort == "Size" { return a.size > b.size }
+                if sort == "Date" { return a.date > b.date }
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+    }
+
+    private var folders: [Item] { shown.filter(\.isDir) }
+    private var files: [Item] { shown.filter { !$0.isDir } }
+
+    private var breadcrumbs: [(label: String, path: String)] {
+        var result: [(String, String)] = [("Router", "/")]
+        let parts = model.path.split(separator: "/").map(String.init)
+        var current = ""
+        for p in parts {
+            current += "/" + p
+            result.append((p, current))
         }
+        return result
     }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                if !model.error.isEmpty { Text(model.error).foregroundColor(.red).padding() }
-                Text(model.path).font(.footnote).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: grid ? 3 : 1), spacing: 8) {
-                    ForEach(shown) { cell($0) }
+            ZStack(alignment: .bottomTrailing) {
+                Theme.background.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Theme.cardGap) {
+                        breadcrumbBar
+
+                        if showSearch {
+                            SearchField(text: $search, prompt: "Search this folder")
+                        }
+
+                        filterChips
+
+                        if !model.error.isEmpty {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(Theme.rose)
+                                Text(model.error)
+                                    .font(.subheadline)
+                                    .foregroundColor(Theme.text)
+                                Spacer()
+                                Button("Retry") { model.run() }
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(Theme.peach)
+                            }
+                            .softCard(padding: 12)
+                        }
+
+                        if model.busy && model.items.isEmpty {
+                            skeletonGrid
+                        } else if shown.isEmpty && !model.busy {
+                            EmptyState(
+                                icon: filter == .all && search.isEmpty ? "folder" : "magnifyingglass",
+                                message: filter == .all && search.isEmpty
+                                    ? (model.password.isEmpty ? "Add your router details in Settings to start browsing." : "This folder is empty.")
+                                    : "No matching items in this folder.",
+                                buttonTitle: filter != .all || !search.isEmpty ? "Reset filters" : (model.password.isEmpty ? nil : "Refresh"),
+                                action: {
+                                    if filter != .all || !search.isEmpty {
+                                        filter = .all
+                                        search = ""
+                                    } else {
+                                        model.run()
+                                    }
+                                }
+                            )
+                            .padding(.top, 24)
+                        } else {
+                            if model.busy {
+                                HStack(spacing: 8) {
+                                    ProgressView().tint(Theme.sage)
+                                    Text("Refreshing folder…")
+                                        .font(.caption)
+                                        .foregroundColor(Theme.softText)
+                                }
+                                .padding(.horizontal, 4)
+                            }
+
+                            if grid {
+                                if !folders.isEmpty {
+                                    LazyVGrid(columns: [GridItem(.flexible(), spacing: Theme.cardGap), GridItem(.flexible(), spacing: Theme.cardGap)], spacing: Theme.cardGap) {
+                                        ForEach(folders) { folderGridCard($0) }
+                                    }
+                                }
+                                if !files.isEmpty {
+                                    LazyVGrid(columns: [GridItem(.flexible(), spacing: Theme.cardGap), GridItem(.flexible(), spacing: Theme.cardGap)], spacing: Theme.cardGap) {
+                                        ForEach(files) { fileGridCard($0) }
+                                    }
+                                }
+                            } else {
+                                LazyVStack(spacing: 8) {
+                                    ForEach(shown) { listRow($0) }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, Theme.screenPadding)
+                    .padding(.top, 4)
+                    .padding(.bottom, 100)
+                }
+                .refreshable { model.run() }
+
+                // Floating peach + button (only element with shadow)
+                if !selecting && model.moving.isEmpty {
+                    Menu {
+                        Button {
+                            importing = true
+                        } label: {
+                            Label("Upload files", systemImage: "arrow.up.doc")
+                        }
+                        Button {
+                            renaming = nil
+                            text = ""
+                            naming = true
+                        } label: {
+                            Label("New folder", systemImage: "folder.badge.plus")
+                        }
+                        Divider()
+                        Button {
+                            model.run()
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
+                        Picker("Sort by", selection: $sort) {
+                            ForEach(["Name", "Size", "Date"], id: \.self) { Text($0) }
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.title2.weight(.semibold))
+                            .foregroundColor(Color(UIColor(red: 0.11, green: 0.13, blue: 0.11, alpha: 1)))
+                            .frame(width: 58, height: 58)
+                            .background(Theme.peach, in: Circle())
+                            .shadow(color: Color.black.opacity(0.35), radius: 10, x: 0, y: 5)
+                    }
+                    .padding(.trailing, Theme.screenPadding)
+                    .padding(.bottom, 18)
+                    .accessibilityLabel("Add files or folder")
                 }
             }
-            .padding(.horizontal)
-            .background(paper)
-            .refreshable { model.run() }
-            .searchable(text: $search, prompt: "Search this folder")
             .navigationTitle(model.path == "/" ? "Router" : (model.path as NSString).lastPathComponent)
+            .navigationBarTitleDisplayMode(.large)
             .toolbar { bar }
             .safeAreaInset(edge: .bottom) { actions }
-            .overlay { if model.busy { ProgressView().controlSize(.large) } }
-            .disabled(model.busy)
         }
-        .onAppear { if !model.password.isEmpty && model.items.isEmpty { model.run() } }
+        .onAppear {
+            if !model.password.isEmpty && model.items.isEmpty && !model.busy {
+                model.run()
+            }
+        }
         .fullScreenCover(item: $viewing) { i in
-            ViewerView(folder: model.path, siblings: photoTypes.contains(ext(i.name)) ? shown.filter { !$0.isDir && photoTypes.contains(ext($0.name)) } : [i], item: i)
+            let sibs = FileKind.imageExts.contains(ext(i.name))
+                ? shown.filter { !$0.isDir && FileKind.imageExts.contains(ext($0.name)) }
+                : [i]
+            ViewerView(folder: model.path, siblings: sibs, item: i)
                 .environmentObject(model)
         }
         .alert(renaming == nil ? "New folder" : "Rename", isPresented: $naming) {
@@ -99,7 +218,8 @@ struct BrowseView: View {
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 do {
                     try FileManager.default.copyItem(at: url, to: copy)
-                    if model.items.contains(where: { $0.name == url.lastPathComponent }) { existing.append(copy) } else { upload(copy) }
+                    if model.items.contains(where: { $0.name == url.lastPathComponent }) { existing.append(copy) }
+                    else { upload(copy) }
                 } catch { model.error = error.localizedDescription }
                 if access { url.stopAccessingSecurityScopedResource() }
             }
@@ -107,79 +227,353 @@ struct BrowseView: View {
         }
     }
 
-    @ToolbarContentBuilder var bar: some ToolbarContent {
-        ToolbarItem(placement: .navigationBarLeading) {
-            if model.path != "/" {
-                Button { picked = []; model.run(to: (model.path as NSString).deletingLastPathComponent) } label: { Image(systemName: "chevron.left") }
+    private var breadcrumbBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                if model.path != "/" {
+                    Button {
+                        picked = []
+                        filter = .all
+                        model.run(to: (model.path as NSString).deletingLastPathComponent)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(Theme.sage)
+                            .frame(width: 28, height: 28)
+                            .background(Theme.card, in: Circle())
+                            .overlay(Circle().strokeBorder(Theme.outline, lineWidth: 1))
+                    }
+                    .padding(.trailing, 4)
+                    .accessibilityLabel("Back to parent folder")
+                }
+
+                ForEach(Array(breadcrumbs.enumerated()), id: \.offset) { idx, crumb in
+                    let isLast = idx == breadcrumbs.count - 1
+                    Button {
+                        if !isLast {
+                            picked = []
+                            search = ""
+                            filter = .all
+                            model.run(to: crumb.path)
+                        }
+                    } label: {
+                        Text(crumb.label)
+                            .font(.footnote.weight(isLast ? .semibold : .regular))
+                            .foregroundColor(isLast ? Theme.text : Theme.softText)
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 4)
+                    }
+                    .disabled(isLast)
+                    if !isLast {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(Theme.softText.opacity(0.6))
+                    }
+                }
             }
         }
+    }
+
+    private var filterChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(browseFilters) { kind in
+                    Chip(title: kind.rawValue, selected: filter == kind) {
+                        filter = kind
+                    }
+                }
+            }
+        }
+    }
+
+    private var skeletonGrid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Theme.cardGap), count: grid ? 2 : 1), spacing: Theme.cardGap) {
+            ForEach(0..<(grid ? 6 : 7), id: \.self) { _ in
+                SkeletonCard(isGrid: grid)
+            }
+        }
+    }
+
+    @ToolbarContentBuilder private var bar: some ToolbarContent {
         ToolbarItemGroup(placement: .navigationBarTrailing) {
-            Button(selecting ? "Done" : "Select") { selecting.toggle(); picked = [] }
-            Menu {
-                Button("Upload files") { importing = true }
-                Button("New folder") { renaming = nil; text = ""; naming = true }
-                Button("Refresh") { model.run() }
-                Toggle("Grid view", isOn: $grid)
-                Picker("Sort by", selection: $sort) { ForEach(["Name", "Size", "Date"], id: \.self) { Text($0) } }
-            } label: { Image(systemName: "plus.circle.fill") }
-        }
-    }
-
-    @ViewBuilder var actions: some View {
-        if !model.moving.isEmpty {
-            HStack {
-                Button("Move \(model.moving.count) here") { moveHere() }.buttonStyle(.borderedProminent)
-                Button("Cancel") { model.moving = [] }
-            }.padding()
-        } else if selecting && !picked.isEmpty {
-            HStack(spacing: 24) {
-                Button("Download") { picked.forEach(download); finish() }
-                Button("Move") { model.moving = picked.map { join(model.path, $0.name) }; finish() }
-                Button("Delete", role: .destructive) { doomed = Array(picked) }
-            }.padding().background(card, in: Capsule())
-        }
-    }
-
-    func cell(_ item: Item) -> some View {
-        let layout = grid ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 12))
-        return layout {
-            Image(systemName: selecting ? (picked.contains(item) ? "checkmark.circle.fill" : "circle") : icon(item.name, item.isDir))
-                .font(grid ? .largeTitle : .title3).foregroundColor(item.isDir ? sage : peach).frame(minWidth: 32)
-            VStack(alignment: grid ? .center : .leading) {
-                Text(item.name).lineLimit(2)
-                Text(item.isDir ? item.date : "\(bytes(item.size))  \(item.date)").font(.caption).foregroundColor(.secondary)
+            Button {
+                showSearch.toggle()
+                if !showSearch { search = "" }
+            } label: {
+                Image(systemName: showSearch ? "xmark" : "magnifyingglass")
+                    .foregroundColor(Theme.text)
             }
-            if !grid { Spacer() }
-            Menu {
-                if !item.isDir { Button("Download") { download(item) } }
-                Button("Rename") { renaming = item; text = item.name; naming = true }
-                Button("Move") { model.moving = [join(model.path, item.name)] }
-                Button("Delete", role: .destructive) { doomed = [item] }
-            } label: { Image(systemName: "ellipsis").padding(8) }
-        }
-        .padding(12).frame(maxWidth: .infinity).background(card, in: RoundedRectangle(cornerRadius: 14))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if selecting { if picked.remove(item) == nil { picked.insert(item) } }
-            else if item.isDir { search = ""; model.run(to: join(model.path, item.name)) }
-            else if canView(item.name) { viewing = item }
+            .accessibilityLabel(showSearch ? "Close search" : "Search folder")
+
+            Button {
+                Theme.haptic(.light)
+                if reduceMotion {
+                    grid.toggle()
+                } else {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                        grid.toggle()
+                    }
+                }
+            } label: {
+                Image(systemName: grid ? "list.bullet" : "square.grid.2x2")
+                    .foregroundColor(Theme.text)
+            }
+            .accessibilityLabel(grid ? "Switch to list view" : "Switch to grid view")
+
+            Button(selecting ? "Done" : "Select") {
+                Theme.haptic(.light)
+                selecting.toggle()
+                picked = []
+            }
+            .foregroundColor(Theme.sage)
         }
     }
 
-    func finish() { selecting = false; picked = [] }
+    @ViewBuilder private var actions: some View {
+        if !model.moving.isEmpty {
+            HStack(spacing: 12) {
+                Text("\(model.moving.count) selected")
+                    .font(.subheadline)
+                    .foregroundColor(Theme.softText)
+                Spacer()
+                Button("Cancel") { model.moving = [] }
+                    .foregroundColor(Theme.softText)
+                    .frame(minHeight: 44)
+                Button("Move here") { moveHere() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(Color(UIColor(red: 0.11, green: 0.13, blue: 0.11, alpha: 1)))
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 40)
+                    .background(Theme.sage, in: Capsule())
+            }
+            .softCard(raised: true, padding: 12)
+            .padding(.horizontal, Theme.screenPadding)
+            .padding(.bottom, 10)
+        } else if selecting {
+            HStack(spacing: 14) {
+                Button {
+                    Theme.haptic(.light)
+                    if picked.count == shown.count { picked.removeAll() }
+                    else { picked = Set(shown) }
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: picked.count == shown.count && !shown.isEmpty ? "checkmark.circle.fill" : "circle")
+                        Text(picked.count == shown.count && !shown.isEmpty ? "None" : "All").font(.caption2)
+                    }
+                }
+                .foregroundColor(Theme.sage)
+                .frame(maxWidth: .infinity, minHeight: 44)
 
-    func download(_ i: Item) {
+                Button {
+                    picked.filter { !$0.isDir }.forEach(download)
+                    finish()
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "arrow.down.circle")
+                        Text("Download").font(.caption2)
+                    }
+                }
+                .disabled(picked.allSatisfy(\.isDir))
+                .foregroundColor(picked.allSatisfy(\.isDir) ? Theme.softText.opacity(0.4) : Theme.text)
+                .frame(maxWidth: .infinity, minHeight: 44)
+
+                Button {
+                    model.moving = picked.map { join(model.path, $0.name) }
+                    finish()
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "folder")
+                        Text("Move").font(.caption2)
+                    }
+                }
+                .disabled(picked.isEmpty)
+                .foregroundColor(picked.isEmpty ? Theme.softText.opacity(0.4) : Theme.text)
+                .frame(maxWidth: .infinity, minHeight: 44)
+
+                Button(role: .destructive) {
+                    doomed = Array(picked)
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "trash")
+                        Text("Delete").font(.caption2)
+                    }
+                }
+                .disabled(picked.isEmpty)
+                .foregroundColor(picked.isEmpty ? Theme.softText.opacity(0.4) : Theme.rose)
+                .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .softCard(raised: true, padding: 8, cornerRadius: 24)
+            .padding(.horizontal, Theme.screenPadding)
+            .padding(.bottom, 10)
+        }
+    }
+
+    private func folderGridCard(_ item: Item) -> some View {
+        let isPicked = picked.contains(item)
+        let full = join(model.path, item.name)
+        let count = model.folderCount(for: full)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                FolderIcon(name: item.name, size: 46)
+                Spacer()
+                if selecting {
+                    Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundColor(isPicked ? Theme.sage : Theme.softText)
+                } else {
+                    itemMenu(item)
+                }
+            }
+            Text(item.name)
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(Theme.text)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(count.map { "\($0) items" } ?? (item.date.isEmpty ? "Folder" : item.date))
+                .font(.caption)
+                .foregroundColor(Theme.softText)
+                .lineLimit(1)
+        }
+        .softCard(raised: isPicked, padding: 12)
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(isPicked ? Theme.sage : Color.clear, lineWidth: 1.5)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { tap(item) }
+    }
+
+    private func fileGridCard(_ item: Item) -> some View {
+        let isPicked = picked.contains(item)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                FileBadge(name: item.name, size: 44)
+                Spacer()
+                if selecting {
+                    Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundColor(isPicked ? Theme.sage : Theme.softText)
+                } else {
+                    itemMenu(item)
+                }
+            }
+            Text(item.name)
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(Theme.text)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(bytes(item.size) + (item.date.isEmpty ? "" : " · \(item.date)"))
+                .font(.caption)
+                .foregroundColor(Theme.softText)
+                .lineLimit(1)
+        }
+        .softCard(raised: isPicked, padding: 12)
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(isPicked ? Theme.sage : Color.clear, lineWidth: 1.5)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { tap(item) }
+    }
+
+    private func listRow(_ item: Item) -> some View {
+        let isPicked = picked.contains(item)
+        let full = join(model.path, item.name)
+        let count = item.isDir ? model.folderCount(for: full) : nil
+        return HStack(spacing: 12) {
+            if selecting {
+                Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundColor(isPicked ? Theme.sage : Theme.softText)
+                    .frame(width: 28)
+            }
+            if item.isDir {
+                FolderIcon(name: item.name, size: 40)
+            } else {
+                FileBadge(name: item.name, size: 42)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.name)
+                    .font(.body.weight(.medium))
+                    .foregroundColor(Theme.text)
+                    .lineLimit(1)
+                if item.isDir {
+                    Text(count.map { "\($0) items" } ?? (item.date.isEmpty ? "Folder" : item.date))
+                        .font(.caption)
+                        .foregroundColor(Theme.softText)
+                } else {
+                    Text("\(bytes(item.size))" + (item.date.isEmpty ? "" : " · \(item.date)"))
+                        .font(.caption)
+                        .foregroundColor(Theme.softText)
+                }
+            }
+            Spacer()
+            if !selecting {
+                itemMenu(item)
+            }
+        }
+        .softCard(raised: isPicked, padding: 10, cornerRadius: 16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(isPicked ? Theme.sage : Color.clear, lineWidth: 1.5)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { tap(item) }
+    }
+
+    private func itemMenu(_ item: Item) -> some View {
+        Menu {
+            if !item.isDir {
+                Button { download(item) } label: { Label("Download", systemImage: "arrow.down.circle") }
+            }
+            Button {
+                renaming = item
+                text = item.name
+                naming = true
+            } label: { Label("Rename", systemImage: "pencil") }
+            Button {
+                model.moving = [join(model.path, item.name)]
+            } label: { Label("Move", systemImage: "folder") }
+            Divider()
+            Button(role: .destructive) {
+                doomed = [item]
+            } label: { Label("Delete", systemImage: "trash") }
+        } label: {
+            Image(systemName: "ellipsis")
+                .foregroundColor(Theme.softText)
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Options for \(item.name)")
+    }
+
+    private func tap(_ item: Item) {
+        if selecting {
+            Theme.haptic(.light)
+            if picked.remove(item) == nil { picked.insert(item) }
+        } else if item.isDir {
+            search = ""
+            filter = .all
+            model.run(to: join(model.path, item.name))
+        } else if canView(item.name) {
+            viewing = item
+        }
+    }
+
+    private func finish() { selecting = false; picked = [] }
+
+    private func download(_ i: Item) {
         if i.isDir { return }
         model.enqueue(Job(upload: false, remote: join(model.path, i.name), local: downloads, total: i.size))
     }
 
-    func upload(_ url: URL) {
+    private func upload(_ url: URL) {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         model.enqueue(Job(upload: true, remote: join(model.path, url.lastPathComponent), local: url, total: Int64(size)))
     }
 
-    func saveName() {
-        let name = text, old = renaming.map { join(model.path, $0.name) }
+    private func saveName() {
+        let name = text.trimmingCharacters(in: .whitespaces), old = renaming.map { join(model.path, $0.name) }
         if name.isEmpty || name.contains("/") || model.items.contains(where: { $0.name == name }) {
             model.error = "That name is empty, invalid or already used."
             return
@@ -191,7 +585,7 @@ struct BrowseView: View {
         }
     }
 
-    func moveHere() {
+    private func moveHere() {
         let list = model.moving, folder = model.path, used = Set(model.items.map { $0.name })
         model.moving = []
         model.run { ftp in
@@ -205,90 +599,437 @@ struct BrowseView: View {
     }
 }
 
-struct TransfersView: View {
+// MARK: - Home Placeholder (Stage C builds full Home.swift)
+
+struct HomePlaceholderView: View {
     @EnvironmentObject var model: Model
+    @AppStorage("displayName") private var displayName = ""
+    @AppStorage("host") private var host = "192.168.1.1"
+    var goToBrowse: () -> Void
+
+    private var greeting: String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        let base = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening"
+        let name = displayName.trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? base : "\(base), \(name)"
+    }
+
     var body: some View {
         NavigationStack {
-            List(model.jobs.reversed()) { job in
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(job.name, systemImage: job.upload ? "arrow.up.circle" : "arrow.down.circle")
-                    ProgressView(value: min(Double(job.done), Double(job.total)), total: max(Double(job.total), 1))
-                    HStack {
-                        Text("\(job.state)  \(bytes(job.done)) of \(bytes(job.total))").font(.caption)
-                        Spacer()
-                        if job.state == "Waiting" || job.state == "Running" { Button("Cancel") { model.cancel(job.id) } }
-                        else if job.state != "Done" { Button("Retry") { model.start(job.id) } }
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.sectionGap) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Theme.largeTitle(greeting)
+                        Image(systemName: "leaf.fill")
+                            .foregroundColor(Theme.sage)
+                            .font(.title3)
                     }
-                }.buttonStyle(.borderless).listRowBackground(card)
+                    .padding(.top, 8)
+
+                    HStack(spacing: 12) {
+                        Circle()
+                            .fill(model.connected ? Theme.sage : Theme.rose)
+                            .frame(width: 10, height: 10)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(host)
+                                .font(.headline)
+                                .foregroundColor(Theme.text)
+                            Text(model.connected ? "Connected" : "Not connected yet")
+                                .font(.caption)
+                                .foregroundColor(Theme.softText)
+                        }
+                        Spacer()
+                        Button(model.connected ? "Browse" : "Connect") {
+                            if !model.connected { model.run(to: "/") }
+                            goToBrowse()
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(Color(UIColor(red: 0.11, green: 0.13, blue: 0.11, alpha: 1)))
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 38)
+                        .background(Theme.sage, in: Capsule())
+                    }
+                    .softCard()
+
+                    EmptyState(
+                        icon: "pin",
+                        message: "Pins, stars, recent files, and local search arrive in Stage C.",
+                        buttonTitle: "Open Browse",
+                        action: goToBrowse
+                    )
+                }
+                .padding(.horizontal, Theme.screenPadding)
+                .padding(.bottom, 32)
             }
-            .scrollContentBackground(.hidden).background(paper)
-            .navigationTitle("Transfers")
+            .background(Theme.background.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 }
 
+// MARK: - Transfers View
+
+struct TransfersView: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: Theme.cardGap) {
+                    if model.jobs.isEmpty {
+                        EmptyState(
+                            icon: "arrow.up.arrow.down",
+                            message: "Uploads and downloads will appear here."
+                        )
+                        .padding(.top, 40)
+                    } else {
+                        ForEach(model.jobs.reversed()) { job in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 12) {
+                                    FileBadge(name: job.name, size: 40)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(job.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundColor(Theme.text)
+                                            .lineLimit(1)
+                                        Text((job.upload ? "Upload" : "Download") + " · \(job.state)")
+                                            .font(.caption)
+                                            .foregroundColor(job.isFailed ? Theme.rose : Theme.softText)
+                                    }
+                                    Spacer()
+                                    if job.isActive {
+                                        Button("Cancel") { model.cancel(job.id) }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundColor(Theme.rose)
+                                    } else if job.isFailed {
+                                        Button("Retry") { model.start(job.id) }
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundColor(Theme.peach)
+                                    }
+                                }
+                                ProgressView(value: min(Double(job.done), Double(job.total)), total: max(Double(job.total), 1))
+                                    .tint(job.isFailed ? Theme.rose : Theme.sage)
+                                HStack {
+                                    Text("\(bytes(job.done)) of \(bytes(job.total))")
+                                        .font(.caption)
+                                        .foregroundColor(Theme.softText)
+                                    Spacer()
+                                    if job.speed > 0 {
+                                        Text("\(bytes(Int64(job.speed)))/s")
+                                            .font(.caption)
+                                            .foregroundColor(Theme.sage)
+                                    }
+                                }
+                            }
+                            .softCard()
+                        }
+                    }
+                }
+                .padding(.horizontal, Theme.screenPadding)
+                .padding(.vertical, 12)
+            }
+            .background(Theme.background.ignoresSafeArea())
+            .navigationTitle("Transfers")
+            .toolbar {
+                if model.jobs.contains(where: \.isDone) {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("Clear finished") { model.clearFinished() }
+                            .foregroundColor(Theme.peach)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Offline View
+
 struct OfflineView: View {
     @State private var files: [URL] = []
     @State private var doomed: URL?
+
+    private var totalBytes: Int64 {
+        files.reduce(0) { sum, url in
+            sum + Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
     var body: some View {
         NavigationStack {
-            List(files, id: \.self) { url in
-                HStack {
-                    Label(url.lastPathComponent, systemImage: icon(url.lastPathComponent, false))
-                    Spacer()
-                    ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
-                    Button { doomed = url } label: { Image(systemName: "trash") }
-                }.buttonStyle(.borderless).listRowBackground(card)
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.cardGap) {
+                    if files.isEmpty {
+                        EmptyState(
+                            icon: "iphone",
+                            message: "Files you download from your router stay here for offline use."
+                        )
+                        .padding(.top, 40)
+                    } else {
+                        Text("\(files.count) files · \(bytes(totalBytes))")
+                            .font(.caption)
+                            .foregroundColor(Theme.softText)
+                            .padding(.horizontal, 4)
+
+                        ForEach(files, id: \.self) { url in
+                            let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                            HStack(spacing: 12) {
+                                FileBadge(name: url.lastPathComponent, size: 42)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(url.lastPathComponent)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundColor(Theme.text)
+                                        .lineLimit(1)
+                                    Text(bytes(size))
+                                        .font(.caption)
+                                        .foregroundColor(Theme.softText)
+                                }
+                                Spacer()
+                                ShareLink(item: url) {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .foregroundColor(Theme.sage)
+                                        .frame(width: 40, height: 40)
+                                }
+                                Button {
+                                    doomed = url
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .foregroundColor(Theme.rose)
+                                        .frame(width: 40, height: 40)
+                                }
+                            }
+                            .softCard(padding: 12)
+                        }
+                    }
+                }
+                .padding(.horizontal, Theme.screenPadding)
+                .padding(.vertical, 12)
             }
-            .scrollContentBackground(.hidden).background(paper)
+            .background(Theme.background.ignoresSafeArea())
             .navigationTitle("Offline")
             .onAppear { load() }
             .alert("Delete this copy from your iPhone?", isPresented: Binding(get: { doomed != nil }, set: { if !$0 { doomed = nil } })) {
-                Button("Delete", role: .destructive) { if let u = doomed { try? FileManager.default.removeItem(at: u) }; load() }
+                Button("Delete", role: .destructive) {
+                    if let u = doomed { try? FileManager.default.removeItem(at: u) }
+                    load()
+                }
                 Button("Cancel", role: .cancel) {}
             }
         }
     }
-    func load() { files = (try? FileManager.default.contentsOfDirectory(at: downloads, includingPropertiesForKeys: nil)) ?? [] }
+
+    func load() {
+        files = ((try? FileManager.default.contentsOfDirectory(at: downloads, includingPropertiesForKeys: [.fileSizeKey])) ?? [])
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
 }
+
+// MARK: - Settings View
 
 struct SettingsView: View {
     @EnvironmentObject var model: Model
     @AppStorage("host") private var host = "192.168.1.1"
     @AppStorage("user") private var user = "admin"
-    @AppStorage("theme") private var theme = 0
+    @AppStorage("theme") private var theme = 2
+    @AppStorage("displayName") private var displayName = ""
+    @State private var copied = false
+
     var body: some View {
         NavigationStack {
-            Form {
-                TextField("Router IP", text: $host).keyboardType(.decimalPad)
-                TextField("Username", text: $user).textInputAutocapitalization(.never).autocorrectionDisabled()
-                SecureField("Password", text: $model.password)
-                Button("Save and connect") { Keychain.save(model.password); model.run(to: "/") }
-                if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
-                Picker("Theme", selection: $theme) { Text("System").tag(0); Text("Light").tag(1); Text("Dark").tag(2) }
-                CacheRow()
-                Button("Copy FTP log") { UIPasteboard.general.string = model.log.joined(separator: "\n") }
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.sectionGap) {
+                    // Connection card
+                    VStack(alignment: .leading, spacing: 12) {
+                        Theme.sectionTitle("Connection")
+                        VStack(spacing: 12) {
+                            fieldRow(label: "Router IP") {
+                                TextField("192.168.1.1", text: $host)
+                                    .keyboardType(.decimalPad)
+                                    .foregroundColor(Theme.text)
+                            }
+                            Divider().background(Theme.outline)
+                            fieldRow(label: "Username") {
+                                TextField("admin", text: $user)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .foregroundColor(Theme.text)
+                            }
+                            Divider().background(Theme.outline)
+                            fieldRow(label: "Password") {
+                                SecureField("Password", text: $model.password)
+                                    .foregroundColor(Theme.text)
+                            }
+                            Divider().background(Theme.outline)
+                            Button {
+                                Theme.haptic(.light)
+                                Keychain.save(model.password)
+                                model.run(to: "/")
+                            } label: {
+                                HStack {
+                                    if model.busy { ProgressView().tint(Color.black) }
+                                    Text("Save and connect")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .foregroundColor(Color(UIColor(red: 0.11, green: 0.13, blue: 0.11, alpha: 1)))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Theme.sage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(PressableCardStyle())
+
+                            if !model.error.isEmpty {
+                                Text(model.error)
+                                    .font(.caption)
+                                    .foregroundColor(Theme.rose)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            } else if model.connected {
+                                Label("Connected to \(host)", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundColor(Theme.sage)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .softCard()
+                    }
+
+                    // Appearance card
+                    VStack(alignment: .leading, spacing: 12) {
+                        Theme.sectionTitle("Appearance")
+                        VStack(spacing: 12) {
+                            fieldRow(label: "Your name") {
+                                TextField("Optional (for greeting)", text: $displayName)
+                                    .foregroundColor(Theme.text)
+                            }
+                            Divider().background(Theme.outline)
+                            HStack(spacing: 8) {
+                                Text("Theme")
+                                    .font(.subheadline)
+                                    .foregroundColor(Theme.softText)
+                                Spacer()
+                                Picker("Theme", selection: $theme) {
+                                    Text("Dark").tag(2)
+                                    Text("Light").tag(1)
+                                    Text("System").tag(0)
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(maxWidth: 220)
+                            }
+                        }
+                        .softCard()
+                    }
+
+                    // Cache card
+                    VStack(alignment: .leading, spacing: 12) {
+                        Theme.sectionTitle("Cache")
+                        CacheRow()
+                            .softCard()
+                    }
+
+                    // Diagnostics card
+                    VStack(alignment: .leading, spacing: 12) {
+                        Theme.sectionTitle("Diagnostics")
+                        VStack(spacing: 10) {
+                            Button {
+                                UIPasteboard.general.string = model.log.joined(separator: "\n")
+                                copied = true
+                                Theme.haptic(.light)
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                            } label: {
+                                HStack {
+                                    Label(copied ? "Copied FTP log" : "Copy FTP log", systemImage: copied ? "checkmark" : "doc.on.doc")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundColor(Theme.text)
+                                    Spacer()
+                                    Text("\(model.log.count) lines")
+                                        .font(.caption)
+                                        .foregroundColor(Theme.softText)
+                                }
+                                .frame(minHeight: 40)
+                            }
+                        }
+                        .softCard()
+                    }
+                }
+                .padding(.horizontal, Theme.screenPadding)
+                .padding(.vertical, 12)
+                .padding(.bottom, 32)
             }
-            .scrollContentBackground(.hidden).background(paper)
+            .background(Theme.background.ignoresSafeArea())
             .navigationTitle("Settings")
         }
     }
+
+    private func fieldRow<Content: View>(label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack {
+            Text(label)
+                .font(.subheadline)
+                .foregroundColor(Theme.softText)
+                .frame(width: 84, alignment: .leading)
+            content()
+        }
+        .frame(minHeight: 36)
+    }
 }
+
+// MARK: - App Entry Point
 
 @main
 struct RouterFilesApp: App {
     @StateObject private var model = Model()
-    @AppStorage("theme") private var theme = 0
+    @AppStorage("theme") private var theme = 2
+    @State private var tab = 1
+
+    init() {
+        let nav = UINavigationBarAppearance()
+        nav.configureWithTransparentBackground()
+        nav.largeTitleTextAttributes = [
+            .font: UIFont(descriptor: UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle).withDesign(.serif) ?? UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle), size: 34),
+            .foregroundColor: UIColor { t in
+                t.userInterfaceStyle == .dark
+                    ? UIColor(red: 0xED/255.0, green: 0xE8/255.0, blue: 0xDD/255.0, alpha: 1)
+                    : UIColor(red: 0x24/255.0, green: 0x2A/255.0, blue: 0x25/255.0, alpha: 1)
+            }
+        ]
+        nav.titleTextAttributes = [
+            .foregroundColor: UIColor { t in
+                t.userInterfaceStyle == .dark
+                    ? UIColor(red: 0xED/255.0, green: 0xE8/255.0, blue: 0xDD/255.0, alpha: 1)
+                    : UIColor(red: 0x24/255.0, green: 0x2A/255.0, blue: 0x25/255.0, alpha: 1)
+            }
+        ]
+        UINavigationBar.appearance().standardAppearance = nav
+        UINavigationBar.appearance().scrollEdgeAppearance = nav
+
+        let tabBar = UITabBarAppearance()
+        tabBar.configureWithOpaqueBackground()
+        tabBar.backgroundColor = UIColor { t in
+            t.userInterfaceStyle == .dark
+                ? UIColor(red: 0x1B/255.0, green: 0x21/255.0, blue: 0x1D/255.0, alpha: 0.96)
+                : UIColor(red: 0xF5/255.0, green: 0xF1/255.0, blue: 0xE8/255.0, alpha: 0.96)
+        }
+        UITabBar.appearance().standardAppearance = tabBar
+        UITabBar.appearance().scrollEdgeAppearance = tabBar
+    }
+
     var body: some Scene {
         WindowGroup {
-            TabView {
-                BrowseView().tabItem { Label("Browse", systemImage: "folder") }
-                TransfersView().tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }
-                OfflineView().tabItem { Label("Offline", systemImage: "iphone") }
-                SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }
+            TabView(selection: $tab) {
+                HomePlaceholderView(goToBrowse: { tab = 1 })
+                    .tabItem { Label("Home", systemImage: "house") }
+                    .tag(0)
+                BrowseView()
+                    .tabItem { Label("Browse", systemImage: "folder") }
+                    .tag(1)
+                TransfersView()
+                    .tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }
+                    .tag(2)
+                OfflineView()
+                    .tabItem { Label("Offline", systemImage: "iphone") }
+                    .tag(3)
+                SettingsView()
+                    .tabItem { Label("Settings", systemImage: "gearshape") }
+                    .tag(4)
             }
             .environmentObject(model)
-            .tint(sage)
+            .tint(Theme.sage)
             .preferredColorScheme(theme == 1 ? .light : theme == 2 ? .dark : nil)
         }
     }

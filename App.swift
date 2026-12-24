@@ -11,9 +11,13 @@ struct Job: Identifiable {
     var local: URL
     let total: Int64
     var done: Int64 = 0
+    var speed: Double = 0
     var state = "Waiting"
     var flag = Flag()
     var name: String { (remote as NSString).lastPathComponent }
+    var isActive: Bool { state == "Waiting" || state == "Running" }
+    var isDone: Bool { state == "Done" }
+    var isFailed: Bool { !isActive && !isDone }
 }
 
 enum Keychain {
@@ -42,10 +46,13 @@ let downloads: URL = {
 final class Model: ObservableObject {
     @Published var path = "/"
     @Published var items: [Item] = []
+    @Published var visited: [String: [Item]] = [:]
     @Published var jobs: [Job] = []
     @Published var moving: [String] = []
     @Published var error = ""
     @Published var busy = false
+    @Published var connected = false
+    @Published var lastConnected: Date?
     @Published var log: [String] = []
     @Published var password = Keychain.load()
 
@@ -61,22 +68,42 @@ final class Model: ObservableObject {
         try work(ftp)
     }
 
-    /// Runs an action, then reloads the folder.
+    func folderCount(for fullPath: String) -> Int? {
+        visited[fullPath]?.count
+    }
+
+    /// Runs an action, then reloads the folder. Keeps cached items visible while refreshing.
     func run(to newPath: String? = nil, _ action: @escaping (FTP) throws -> Void = { _ in }) {
         let target = newPath ?? path
+        if let cached = visited[target], target != path {
+            items = cached
+            path = target
+        }
         busy = true
         error = ""
         browse.async {
             var message = ""
             var result: [Item]?
+            var didConnect = false
             do {
                 try self.session { ftp in
+                    didConnect = true
                     do { try action(ftp) } catch { message = error.localizedDescription }
                     result = try ftp.list(target)
                 }
             } catch { message = error.localizedDescription }
             DispatchQueue.main.async {
-                if let r = result { self.items = r; self.path = target }
+                if didConnect {
+                    self.connected = true
+                    self.lastConnected = Date()
+                } else {
+                    self.connected = false
+                }
+                if let r = result {
+                    self.items = r
+                    self.visited[target] = r
+                    self.path = target
+                }
                 self.error = message
                 self.busy = false
             }
@@ -88,10 +115,14 @@ final class Model: ObservableObject {
         start(job.id)
     }
 
+    func clearFinished() {
+        jobs.removeAll { $0.isDone }
+    }
+
     private func update(_ id: UUID, _ change: @escaping (inout Job) -> Void) {
         DispatchQueue.main.async {
             if let i = self.jobs.firstIndex(where: { $0.id == id }) { change(&self.jobs[i]) }
-            UIApplication.shared.isIdleTimerDisabled = self.jobs.contains { $0.state == "Waiting" || $0.state == "Running" }
+            UIApplication.shared.isIdleTimerDisabled = self.jobs.contains { $0.isActive }
         }
     }
 
@@ -99,14 +130,23 @@ final class Model: ObservableObject {
         guard let i = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[i].flag = Flag()
         jobs[i].state = "Waiting"
+        jobs[i].speed = 0
         let job = jobs[i]
         queue.async {
             if job.flag.on { return }
             self.update(id) { $0.state = "Running" }
-            var last = Date.distantPast
+            var lastTime = Date()
+            var lastBytes: Int64 = job.done
             let progress: (Int64) throws -> Void = { n in
                 if job.flag.on { throw FTPError(text: "Cancelled") }
-                if Date().timeIntervalSince(last) > 0.2 { last = Date(); self.update(id) { $0.done = n } }
+                let now = Date()
+                let dt = now.timeIntervalSince(lastTime)
+                if dt > 0.25 {
+                    let rate = Double(max(0, n - lastBytes)) / dt
+                    lastTime = now
+                    lastBytes = n
+                    self.update(id) { $0.done = n; $0.speed = rate }
+                }
             }
             do {
                 var saved = job.local
@@ -125,11 +165,11 @@ final class Model: ObservableObject {
                         try FileManager.default.moveItem(at: part, to: saved)
                     }
                 }
-                self.update(id) { $0.state = "Done"; $0.done = $0.total; $0.local = saved }
+                self.update(id) { $0.state = "Done"; $0.done = $0.total; $0.speed = 0; $0.local = saved }
                 if job.upload { DispatchQueue.main.async { self.run() } }
             } catch {
                 let m = error.localizedDescription
-                self.update(id) { $0.state = m }
+                self.update(id) { $0.state = m; $0.speed = 0 }
             }
         }
     }
@@ -138,5 +178,6 @@ final class Model: ObservableObject {
         guard let i = jobs.firstIndex(where: { $0.id == id }) else { return }
         jobs[i].flag.on = true
         jobs[i].state = "Cancelled"
+        jobs[i].speed = 0
     }
 }
