@@ -6,7 +6,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Compile and package
@@ -39,7 +39,7 @@ jobs:
                   bitmapDataPlanes: nil,
                   pixelsWide: size, pixelsHigh: size,
                   bitsPerSample: 8, samplesPerPixel: 4,
-                  hasAlpha: false, isPlanar: false,
+                  hasAlpha: true, isPlanar: false,
                   colorSpaceName: .deviceRGB,
                   bytesPerRow: 0, bitsPerPixel: 0
               )!

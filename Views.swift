@@ -564,7 +564,6 @@ struct BrowseView: View {
         let isPicked = picked.contains(item)
         let full = join(model.path, item.name)
         let starred = store.isStarred(full)
-        let thumb = cachedImageThumbnail(remote: full, size: item.size, stamp: item.stamp, name: item.name)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
                 RemoteThumbnailView(folder: model.path, item: item, size: 52)
