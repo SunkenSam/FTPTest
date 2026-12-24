@@ -80,7 +80,7 @@ final class FTPStreamProxy {
         lock.lock()
         entries[token] = entry
         entryOrder.append(token)
-        while entryOrder.count > 24 {
+        while entryOrder.count > 1000 {
             let old = entryOrder.removeFirst()
             entries.removeValue(forKey: old)
         }
@@ -474,12 +474,20 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     private func refreshTracks() {
         let audioIndexes = (vlc.audioTrackIndexes as? [NSNumber]) ?? []
         let audioNames = (vlc.audioTrackNames as? [String]) ?? []
-        audioTracks = zip(audioIndexes, audioNames).map { (index: $0.intValue, name: $1) }
+        let newAudio = zip(audioIndexes, audioNames).map { (index: $0.intValue, name: $1) }
+        if newAudio.map(\.index) != audioTracks.map(\.index) || newAudio.map(\.name) != audioTracks.map(\.name) {
+            audioTracks = newAudio
+        }
         let subtitleIndexes = (vlc.videoSubTitlesIndexes as? [NSNumber]) ?? []
         let subtitleNames = (vlc.videoSubTitlesNames as? [String]) ?? []
-        subtitleTracks = zip(subtitleIndexes, subtitleNames).map { (index: $0.intValue, name: $1) }
-        currentAudioTrack = Int(vlc.currentAudioTrackIndex)
-        currentSubtitleTrack = Int(vlc.currentVideoSubTitleIndex)
+        let newSubtitles = zip(subtitleIndexes, subtitleNames).map { (index: $0.intValue, name: $1) }
+        if newSubtitles.map(\.index) != subtitleTracks.map(\.index) || newSubtitles.map(\.name) != subtitleTracks.map(\.name) {
+            subtitleTracks = newSubtitles
+        }
+        let newAudioIndex = Int(vlc.currentAudioTrackIndex)
+        if newAudioIndex != currentAudioTrack { currentAudioTrack = newAudioIndex }
+        let newSubtitleIndex = Int(vlc.currentVideoSubTitleIndex)
+        if newSubtitleIndex != currentSubtitleTrack { currentSubtitleTrack = newSubtitleIndex }
     }
 
     func configure(url: URL, title: String, isVideo: Bool, resumeKey: String) {
@@ -942,18 +950,18 @@ struct MediaPlayerView: View {
 
     private var trackMenu: some View {
         Menu {
-            if !controller.audioTracks.isEmpty {
-                Section("Audio") {
-                    ForEach(controller.audioTracks, id: \.index) { track in
-                        Button {
-                            controller.setAudioTrack(track.index)
-                        } label: {
-                            Label(track.name, systemImage: controller.currentAudioTrack == track.index ? "checkmark" : "speaker.wave.2")
-                        }
+            Menu {
+                ForEach(controller.audioTracks, id: \.index) { track in
+                    Button {
+                        controller.setAudioTrack(track.index)
+                    } label: {
+                        Label(track.name, systemImage: controller.currentAudioTrack == track.index ? "checkmark" : "speaker.wave.2")
                     }
                 }
+            } label: {
+                Label("Audio track", systemImage: "speaker.wave.2")
             }
-            Section("Subtitles") {
+            Menu {
                 Button {
                     controller.setSubtitleTrack(-1)
                 } label: {
@@ -976,8 +984,10 @@ struct MediaPlayerView: View {
                         }
                     }
                 }
+            } label: {
+                Label("Subtitles", systemImage: "captions.bubble")
             }
-            Section("Subtitle delay") {
+            Menu {
                 ForEach([-2000, -1000, -500, 0, 500, 1000, 2000], id: \.self) { value in
                     Button {
                         controller.setSubtitleDelay(value)
@@ -986,8 +996,10 @@ struct MediaPlayerView: View {
                               systemImage: controller.subtitleDelay == value ? "checkmark" : "timer")
                     }
                 }
+            } label: {
+                Label("Subtitle delay", systemImage: "timer")
             }
-            Section("Subtitle size (applies next play)") {
+            Menu {
                 ForEach([75, 100, 125, 150, 200], id: \.self) { value in
                     Button {
                         controller.subtitleScale = value
@@ -995,6 +1007,8 @@ struct MediaPlayerView: View {
                         Label("\(value)%", systemImage: controller.subtitleScale == value ? "checkmark" : "textformat.size")
                     }
                 }
+            } label: {
+                Label("Subtitle size", systemImage: "textformat.size")
             }
         } label: {
             Image(systemName: "captions.bubble")
