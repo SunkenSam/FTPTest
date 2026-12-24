@@ -2,8 +2,10 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import MediaPlayer
+import CoreImage.CIFilterBuiltins
 import MobileVLCKit
 import MediaPlayer
+import CoreImage.CIFilterBuiltins
 
 let audioTypes: Set<String> = ["mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac", "ogg", "oga", "opus", "wma", "mka", "ape", "mp2", "amr", "awb", "dts", "ac3", "eac3", "m4b", "aax"]
 let videoTypes: Set<String> = ["mp4", "mov", "m4v", "3gp", "3gpp", "mkv", "webm", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "ogv", "divx", "vob", "rm", "rmvb", "asf", "f4v"]
@@ -792,7 +794,12 @@ struct MediaPlayerView: View {
         let raw = controller.currentItem?.title ?? controller.title
         return (raw as NSString).deletingPathExtension
     }
-    private var accent: Color { Color(red: 0.72, green: 0.87, blue: 0.72) }
+    private var accent: Color {
+        guard let artwork = controller.artwork, let color = artwork.averageColor else {
+            return Color(red: 0.72, green: 0.87, blue: 0.72)
+        }
+        return Color(uiColor: color).opacity(0.92)
+    }
 
     var body: some View {
         ZStack {
@@ -1082,6 +1089,19 @@ struct MediaPlayerView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
 
+                HStack(spacing: 7) {
+                    Image(systemName: "externaldrive.connected.to.line.below")
+                    Text("Router Files")
+                    Text("•")
+                    Text(controller.currentItem?.lyrics.isEmpty == false ? "Synced lyrics" : "FTP stream")
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundColor(.white.opacity(0.78))
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(Color.white.opacity(0.10), in: Capsule())
+                .padding(.top, 4)
+
                 if showLyrics {
                     SyncedLyricsView(option: controller.currentItem?.lyrics.first)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1180,20 +1200,41 @@ struct MediaPlayerView: View {
     }
 
     private var materialSeek: some View {
-        VStack(spacing: 6) {
-            Slider(
-                value: $scrubValue,
-                in: 0...max(1, controller.duration),
-                onEditingChanged: { editing in
-                    scrubbing = editing
-                    if !editing { controller.seek(to: scrubValue) }
+        VStack(spacing: 8) {
+            GeometryReader { geo in
+                let progress = controller.duration > 0
+                    ? min(1, max(0, (scrubbing ? scrubValue : controller.current) / controller.duration))
+                    : 0
+                let bars = 56
+                HStack(alignment: .center, spacing: 3) {
+                    ForEach(0..<bars, id: \.self) { index in
+                        let seed = abs(sin(Double(index) * 12.9898 + Double(displayTitle.count))) 
+                        let height = 6 + seed * 22
+                        Capsule()
+                            .fill(Double(index) / Double(bars) <= progress ? accent : Color.white.opacity(0.28))
+                            .frame(width: max(2, (geo.size.width - CGFloat(bars - 1) * 3) / CGFloat(bars)), height: height)
+                    }
                 }
-            )
-            .tint(accent)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            scrubbing = true
+                            let fraction = min(1, max(0, value.location.x / max(1, geo.size.width)))
+                            scrubValue = fraction * controller.duration
+                        }
+                        .onEnded { _ in
+                            scrubbing = false
+                            controller.seek(to: scrubValue)
+                        }
+                )
+            }
+            .frame(height: 34)
             HStack {
                 Text(timeText(scrubbing ? scrubValue : controller.current))
                 Spacer()
-                Text(timeText(controller.duration))
+                Text("-\(timeText(max(0, controller.duration - (scrubbing ? scrubValue : controller.current))))")
             }
             .font(.caption.monospacedDigit().weight(.semibold))
             .foregroundColor(.white.opacity(0.72))
@@ -1210,7 +1251,9 @@ struct MediaPlayerView: View {
             }
             Button(action: controller.previous) {
                 Image(systemName: "backward.end.fill")
-                    .font(.system(size: 34))
+                    .font(.system(size: 28))
+                    .frame(width: 62, height: 62)
+                    .background(Color.white.opacity(0.12), in: Circle())
                     .frame(maxWidth: .infinity)
             }
             .disabled(!controller.canPrevious)
@@ -1224,7 +1267,9 @@ struct MediaPlayerView: View {
             .frame(maxWidth: .infinity)
             Button(action: controller.next) {
                 Image(systemName: "forward.end.fill")
-                    .font(.system(size: 34))
+                    .font(.system(size: 28))
+                    .frame(width: 62, height: 62)
+                    .background(Color.white.opacity(0.12), in: Circle())
                     .frame(maxWidth: .infinity)
             }
             .disabled(!controller.canNext)
@@ -1478,5 +1523,26 @@ struct MiniPlayerView: View {
                 controller.isExpanded = true
             }
         }
+    }
+}
+
+
+extension UIImage {
+    var averageColor: UIColor? {
+        guard let input = CIImage(image: self) else { return nil }
+        let extent = input.extent
+        guard let filter = CIFilter(name: "CIAreaAverage", parameters: [
+            kCIInputImageKey: input,
+            kCIInputExtentKey: CIVector(cgRect: extent)
+        ]), let output = filter.outputImage else { return nil }
+        var bitmap = [UInt8](repeating: 0, count: 4)
+        CIContext().render(output, toBitmap: &bitmap, rowBytes: 4,
+                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                           format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        // Lift dark artwork colours toward a Material tonal accent.
+        let lift: (UInt8) -> CGFloat = { value in
+            min(1, CGFloat(value) / 255 * 0.72 + 0.34)
+        }
+        return UIColor(red: lift(bitmap[0]), green: lift(bitmap[1]), blue: lift(bitmap[2]), alpha: 1)
     }
 }
