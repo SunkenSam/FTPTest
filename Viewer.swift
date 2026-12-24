@@ -231,6 +231,7 @@ struct ViewerView: View {
     private var mediaQueue: [MediaQueueItem] {
         let folderItems = model.visited[folder] ?? siblings
         let subtitleItems = folderItems.filter { ["srt", "ass", "ssa", "vtt", "sub"].contains(ext($0.name)) }
+        let lyricItems = folderItems.filter { ["ttml", "elrc", "lrc"].contains(ext($0.name)) }
         return siblings.compactMap { sibling in
             let url: URL?
             if let local = localURLs[sibling.name] ?? (sibling.name == item.name ? localURL : nil) {
@@ -251,6 +252,20 @@ struct ViewerView: View {
                 }
                 return subtitleURL.map { MediaSubtitleOption(name: subtitle.name, url: $0) }
             }
+            let lyrics = lyricItems.compactMap { lyric -> MediaSubtitleOption? in
+                let lyricBase = (lyric.name as NSString).deletingPathExtension.lowercased()
+                guard lyricBase == base || lyricBase.hasPrefix(base + ".") || lyricBase.hasPrefix(base + "-") else { return nil }
+                let lyricURL: URL?
+                if let local = localURLs[lyric.name] {
+                    lyricURL = local
+                } else {
+                    lyricURL = FTPStreamProxy.shared.url(remote: join(folder, lyric.name), size: lyric.size, name: lyric.name)
+                }
+                return lyricURL.map { MediaSubtitleOption(name: lyric.name, url: $0) }
+            }.sorted {
+                let order = ["ttml": 0, "elrc": 1, "lrc": 2]
+                return (order[ext($0.name)] ?? 3) < (order[ext($1.name)] ?? 3)
+            }
             let key = (localURLs[sibling.name] ?? (sibling.name == item.name ? localURL : nil)).map { "local|\($0.path)" }
                 ?? cacheKey(remote: join(folder, sibling.name), size: sibling.size, stamp: sibling.stamp)
             return MediaQueueItem(
@@ -258,7 +273,8 @@ struct ViewerView: View {
                 url: url,
                 isVideo: isVideoFile(sibling.name),
                 resumeKey: "rf_media_pos_" + key,
-                subtitles: subtitles
+                subtitles: subtitles,
+                lyrics: lyrics
             )
         }
     }
