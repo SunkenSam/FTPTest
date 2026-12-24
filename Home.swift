@@ -106,18 +106,7 @@ struct HomeView: View {
             .background(Theme.background.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .fullScreenCover(item: $viewing) { rec in
-                let visited = model.visited[rec.folder] ?? []
-                let siblings: [Item]
-                if isVideoFile(rec.name) {
-                    siblings = visited.filter { !$0.isDir && isVideoFile($0.name) }
-                } else if isAudioFile(rec.name) {
-                    siblings = visited.filter { !$0.isDir && isAudioFile($0.name) }
-                } else if FileKind.imageExts.contains(ext(rec.name)) {
-                    siblings = visited.filter { !$0.isDir && FileKind.imageExts.contains(ext($0.name)) }
-                } else {
-                    siblings = []
-                }
-                ViewerView(folder: rec.folder, siblings: siblings.isEmpty ? [rec.toItem()] : siblings, item: rec.toItem())
+                ViewerView(folder: rec.folder, siblings: viewerSiblings(for: rec), item: rec.toItem())
                     .environmentObject(model)
                     .environmentObject(store)
             }
@@ -364,6 +353,21 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    private func viewerSiblings(for rec: SavedRecord) -> [Item] {
+        let visited = model.visited[rec.folder] ?? []
+        let siblings: [Item]
+        if isVideoFile(rec.name) {
+            siblings = visited.filter { !$0.isDir && isVideoFile($0.name) }
+        } else if isAudioFile(rec.name) {
+            siblings = visited.filter { !$0.isDir && isAudioFile($0.name) }
+        } else if FileKind.imageExts.contains(ext(rec.name)) {
+            siblings = visited.filter { !$0.isDir && FileKind.imageExts.contains(ext($0.name)) }
+        } else {
+            siblings = []
+        }
+        return siblings.isEmpty ? [rec.toItem()] : siblings
     }
 
     private func openRecord(_ rec: SavedRecord) {

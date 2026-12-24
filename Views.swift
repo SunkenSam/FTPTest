@@ -187,17 +187,7 @@ struct BrowseView: View {
             }
         }
         .fullScreenCover(item: $viewing) { i in
-            let sibs: [Item]
-            if FileKind.imageExts.contains(ext(i.name)) {
-                sibs = shown.filter { !$0.isDir && FileKind.imageExts.contains(ext($0.name)) }
-            } else if FileKind.videoExts.contains(ext(i.name)) {
-                sibs = shown.filter { !$0.isDir && FileKind.videoExts.contains(ext($0.name)) }
-            } else if FileKind.audioExts.contains(ext(i.name)) {
-                sibs = shown.filter { !$0.isDir && FileKind.audioExts.contains(ext($0.name)) }
-            } else {
-                sibs = [i]
-            }
-            ViewerView(folder: model.path, siblings: sibs, item: i)
+            ViewerView(folder: model.path, siblings: viewerSiblings(for: i), item: i)
                 .environmentObject(model)
                 .environmentObject(store)
         }
@@ -235,6 +225,19 @@ struct BrowseView: View {
             }
             clash = existing
         }
+    }
+
+    private func viewerSiblings(for item: Item) -> [Item] {
+        if FileKind.imageExts.contains(ext(item.name)) {
+            return shown.filter { !$0.isDir && FileKind.imageExts.contains(ext($0.name)) }
+        }
+        if FileKind.videoExts.contains(ext(item.name)) {
+            return shown.filter { !$0.isDir && FileKind.videoExts.contains(ext($0.name)) }
+        }
+        if FileKind.audioExts.contains(ext(item.name)) {
+            return shown.filter { !$0.isDir && FileKind.audioExts.contains(ext($0.name)) }
+        }
+        return [item]
     }
 
     private var breadcrumbBar: some View {
@@ -898,26 +901,13 @@ struct OfflineView: View {
             .navigationTitle("Offline")
             .onAppear { load() }
             .fullScreenCover(item: $viewing) { entry in
-                let fake = Item(name: entry.url.lastPathComponent, isDir: false, isLink: false, size: entry.size, date: "", stamp: "")
-                let siblingURLs = files.filter { url in
-                    let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                    if isDir { return false }
-                    if isVideoFile(entry.url.lastPathComponent) { return isVideoFile(url.lastPathComponent) }
-                    if isAudioFile(entry.url.lastPathComponent) { return isAudioFile(url.lastPathComponent) }
-                    return url == entry.url
-                }
-                let siblings = siblingURLs.map { url in
-                    Item(
-                        name: url.lastPathComponent,
-                        isDir: false,
-                        isLink: false,
-                        size: Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0),
-                        date: "",
-                        stamp: ""
-                    )
-                }
-                let localURLs = Dictionary(uniqueKeysWithValues: siblingURLs.map { ($0.lastPathComponent, $0) })
-                ViewerView(folder: "", siblings: siblings.isEmpty ? [fake] : siblings, item: fake, localURL: entry.url, localURLs: localURLs)
+                ViewerView(
+                    folder: "",
+                    siblings: localSiblings(for: entry),
+                    item: Item(name: entry.url.lastPathComponent, isDir: false, isLink: false, size: entry.size, date: "", stamp: ""),
+                    localURL: entry.url,
+                    localURLs: localSiblingURLs(for: entry)
+                )
                     .environmentObject(model)
                     .environmentObject(store)
             }
@@ -929,6 +919,34 @@ struct OfflineView: View {
                 Button("Cancel", role: .cancel) {}
             }
         }
+    }
+
+    private func localSiblingURLs(for entry: LocalViewingItem) -> [String: URL] {
+        let siblingURLs = files.filter { url in
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir { return false }
+            if isVideoFile(entry.url.lastPathComponent) { return isVideoFile(url.lastPathComponent) }
+            if isAudioFile(entry.url.lastPathComponent) { return isAudioFile(url.lastPathComponent) }
+            return url == entry.url
+        }
+        return Dictionary(uniqueKeysWithValues: siblingURLs.map { ($0.lastPathComponent, $0) })
+    }
+
+    private func localSiblings(for entry: LocalViewingItem) -> [Item] {
+        let siblings = localSiblingURLs(for: entry).values.map { url in
+            Item(
+                name: url.lastPathComponent,
+                isDir: false,
+                isLink: false,
+                size: Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0),
+                date: "",
+                stamp: ""
+            )
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if siblings.isEmpty {
+            return [Item(name: entry.url.lastPathComponent, isDir: false, isLink: false, size: entry.size, date: "", stamp: "")]
+        }
+        return siblings
     }
 
     func load() {
