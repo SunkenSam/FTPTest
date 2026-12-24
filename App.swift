@@ -56,6 +56,8 @@ final class Model: ObservableObject {
     @Published var lastConnected: Date?
     @Published var log: [String] = []
     @Published var password = Keychain.load()
+    @Published var searchHits: [(folder: String, item: Item)] = []
+    @Published var searchingEverywhere = false
 
     private let browse = DispatchQueue(label: "browse")
     private let queue = DispatchQueue(label: "transfer")
@@ -107,6 +109,76 @@ final class Model: ObservableObject {
                 }
                 self.error = message
                 self.busy = false
+            }
+        }
+    }
+
+    func searchEverywhere(_ query: String) {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return }
+        searchingEverywhere = true
+        searchHits = []
+        error = ""
+        browse.async {
+            var hits: [(folder: String, item: Item)] = []
+            var queue = ["/"]
+            var seen = Set<String>()
+            do {
+                try self.session { ftp in
+                    while !queue.isEmpty && seen.count < 2000 && hits.count < 500 {
+                        let folder = queue.removeFirst()
+                        if seen.contains(folder) { continue }
+                        seen.insert(folder)
+                        let children = try ftp.list(folder)
+                        DispatchQueue.main.async { self.visited[folder] = children }
+                        for child in children {
+                            if child.name.localizedCaseInsensitiveContains(needle) {
+                                hits.append((folder: folder, item: child))
+                            }
+                            if child.isDir && !child.isLink {
+                                queue.append(join(folder, child.name))
+                            }
+                        }
+                        let snapshot = hits
+                        DispatchQueue.main.async { self.searchHits = snapshot }
+                    }
+                }
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async { self.error = message }
+            }
+            DispatchQueue.main.async {
+                self.searchHits = hits
+                self.searchingEverywhere = false
+                self.connected = true
+                self.lastConnected = Date()
+            }
+        }
+    }
+
+    func copyItem(_ item: Item, in folder: String) {
+        let remote = join(folder, item.name)
+        let base = (item.name as NSString).deletingPathExtension
+        let pathExtension = (item.name as NSString).pathExtension
+        var copyName = base + " copy" + (pathExtension.isEmpty ? "" : "." + pathExtension)
+        var number = 2
+        while items.contains(where: { $0.name == copyName }) {
+            copyName = base + " copy \(number)" + (pathExtension.isEmpty ? "" : "." + pathExtension)
+            number += 1
+        }
+        let destination = join(folder, copyName)
+        browse.async {
+            do {
+                let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try self.session { ftp in
+                    try ftp.download(remote, to: temp) { _ in }
+                    try ftp.upload(temp, to: destination, resume: false) { _ in }
+                }
+                try? FileManager.default.removeItem(at: temp)
+                DispatchQueue.main.async { self.run() }
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async { self.error = message }
             }
         }
     }
