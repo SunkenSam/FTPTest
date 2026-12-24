@@ -281,7 +281,7 @@ struct ViewerView: View {
 
     var body: some View {
         ZStack {
-            Theme.background.ignoresSafeArea()
+            VyseAmbientBackground()
 
             // Hidden converter for .sdocx
             if let note = note {
@@ -320,7 +320,7 @@ struct ViewerView: View {
             } else if isMedia, mediaURL != nil {
                 MediaPlayerView(queue: mediaQueue, startIndex: siblingIndex ?? 0)
                     .id(item.id)
-                    .ignoresSafeArea(edges: .bottom)
+                    .ignoresSafeArea(.all)
             } else if isPhoto, let img = photoImage {
                 PhotoZoomView(
                     image: img,
@@ -341,7 +341,7 @@ struct ViewerView: View {
                     },
                     onTap: { toggleChrome() }
                 )
-                .ignoresSafeArea(edges: .bottom)
+                .ignoresSafeArea(.all)
             } else {
                 VStack(spacing: 16) {
                     if status.hasPrefix("Loading") || status.hasPrefix("Preparing") {
