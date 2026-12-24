@@ -460,7 +460,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
 
     func setSubtitleDelay(_ milliseconds: Int) {
         subtitleDelay = milliseconds
-        vlc.currentVideoSubTitleDelay = Int32(milliseconds)
+        vlc.currentVideoSubTitleDelay = milliseconds
     }
 
     func setAspectFill(_ fill: Bool) {
