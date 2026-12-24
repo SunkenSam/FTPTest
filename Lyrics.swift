@@ -393,42 +393,64 @@ final class LyricsLoader: ObservableObject {
     @Published var failed = false
     private var loadedURL: String?
 
+    private var loadTask: Task<Void, Never>?
+
     func load(option: MediaSubtitleOption?) async {
-        let targetKey = option?.url.absoluteString ?? "none"
-        if loadedURL == targetKey && (!lines.isEmpty || failed) { return }
+        let targetKey = option?.name ?? "none"
+        let fullKey = option.map { "\($0.name)|\($0.url.lastPathComponent)" } ?? "none"
+        if loadedURL == fullKey && (!lines.isEmpty || failed) { return }
         await MainActor.run {
-            loadedURL = targetKey
+            loadedURL = fullKey
             lines = []
             failed = false
+            loading = option != nil
         }
         guard let option else { return }
-        await MainActor.run { loading = true }
-        defer { Task { @MainActor in self.loading = false } }
 
-        let hash = SHA256.hash(data: Data(option.name.utf8)).map { String(format: "%02x", $0) }.joined()
+        // Key by URL path component (excluding rotating proxy token) + filename to avoid cross-folder collisions.
+        let stableKey = option.url.isFileURL
+            ? option.url.path
+            : "\(option.url.path.split(separator: "/").dropFirst().joined(separator: "/"))|\(option.name)"
+        let hash = SHA256.hash(data: Data(stableKey.utf8)).map { String(format: "%02x", $0) }.joined()
         let lyricsCacheDir = cacheDir.appendingPathComponent("lyrics")
         let cachedFile = lyricsCacheDir.appendingPathComponent(hash + "." + ext(option.name))
 
         do {
             let data: Data
+            var shouldCache = false
             if option.url.isFileURL {
                 data = try Data(contentsOf: option.url)
             } else if let cached = try? Data(contentsOf: cachedFile), !cached.isEmpty {
                 data = cached
             } else {
-                let fetched = try await URLSession.shared.data(from: option.url).0
-                try? FileManager.default.createDirectory(at: lyricsCacheDir, withIntermediateDirectories: true)
-                try? fetched.write(to: cachedFile, options: .atomic)
+                let (fetched, response) = try await URLSession.shared.data(from: option.url)
+                if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                    throw URLError(.badServerResponse)
+                }
                 data = fetched
+                shouldCache = true
             }
             let parsed = LyricsParser.parse(data, filename: option.name)
+            if shouldCache && !parsed.isEmpty {
+                try? FileManager.default.createDirectory(at: lyricsCacheDir, withIntermediateDirectories: true)
+                try? data.write(to: cachedFile, options: .atomic)
+            }
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard self.loadedURL == fullKey else { return }
                 self.lines = parsed
                 self.failed = parsed.isEmpty
+                self.loading = false
             }
         } catch {
-            await MainActor.run { self.failed = true }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard self.loadedURL == fullKey else { return }
+                self.failed = true
+                self.loading = false
+            }
         }
+        _ = targetKey
     }
 }
 

@@ -30,18 +30,32 @@ struct MusicPlayerView: View {
         return list[idx]
     }
 
+    @State private var cachedAccent: Color?
+    @State private var cachedDarkSurface: Color?
+
     private var tonalAccent: Color {
-        if let avg = controller.artwork?.averageColor {
-            return Color(uiColor: avg)
-        }
-        return themeStore.current.accent
+        cachedAccent ?? themeStore.current.accent
     }
 
     private var darkSurface: Color {
-        if let dark = controller.artwork?.darkDominantColor {
-            return Color(uiColor: dark)
+        cachedDarkSurface ?? Color(hex: 0x0B0D18)
+    }
+
+    private func updateArtworkColors(_ image: UIImage?) {
+        guard let image else {
+            cachedAccent = nil
+            cachedDarkSurface = nil
+            return
         }
-        return Color(hex: 0x0B0D18)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let avg = image.averageColor
+            let dark = image.darkDominantColor
+            DispatchQueue.main.async {
+                guard controller.artwork === image else { return }
+                cachedAccent = avg.map { Color(uiColor: $0) }
+                cachedDarkSurface = dark.map { Color(uiColor: $0) }
+            }
+        }
     }
 
     var body: some View {
@@ -768,7 +782,7 @@ private struct MusicQueueSheet: View {
             .navigationTitle("Up Next (\(controller.queue.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") { dismiss() }
                         .foregroundColor(accent)
                 }

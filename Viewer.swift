@@ -4,6 +4,8 @@ import PDFKit
 import WebKit
 import CryptoKit
 import AVFoundation
+import ImageIO
+import Compression
 
 let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("view")
 let photoTypes: Set<String> = ["jpg", "jpeg", "png", "heic", "gif", "webp"]
@@ -31,17 +33,31 @@ func cachedImageThumbnail(remote: String, size: Int64, stamp: String, name: Stri
     return downsampledThumbnail(at: file, maxPixel: 160)
 }
 
+func downsampleImageData(_ data: Data, maxPixel: CGFloat = 160) -> UIImage? {
+    let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let src = CGImageSourceCreateWithData(data as CFData, srcOpts as CFDictionary) else { return nil }
+    let thumbOpts: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxPixel
+    ]
+    guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else { return nil }
+    return UIImage(cgImage: cg)
+}
+
 func downsampledThumbnail(at url: URL, maxPixel: CGFloat = 160) -> UIImage? {
-    guard photoTypes.contains(ext(url.lastPathComponent)),
-          let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-          let img = UIImage(data: data) else { return nil }
-    let scale = min(1, maxPixel / max(img.size.width, img.size.height, 1))
-    let target = CGSize(width: max(1, img.size.width * scale), height: max(1, img.size.height * scale))
-    let fmt = UIGraphicsImageRendererFormat()
-    fmt.scale = 1
-    return UIGraphicsImageRenderer(size: target, format: fmt).image { _ in
-        img.draw(in: CGRect(origin: .zero, size: target))
-    }
+    guard photoTypes.contains(ext(url.lastPathComponent)) else { return nil }
+    let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, srcOpts as CFDictionary) else { return nil }
+    let thumbOpts: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxPixel
+    ]
+    guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else { return nil }
+    return UIImage(cgImage: cg)
 }
 
 
@@ -61,7 +77,33 @@ func pruneCacheIfNeeded() {
     }
 }
 
-private let thumbnailGate = DispatchSemaphore(value: 3)
+private actor ThumbnailLimiter {
+    private var available: Int
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int) { self.available = limit }
+
+    func acquire() async {
+        if available > 0 {
+            available -= 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+        } else {
+            available += 1
+        }
+    }
+}
+
+private let thumbnailLimiter = ThumbnailLimiter(limit: 3)
 
 struct RemoteThumbnailView: View {
     let folder: String
@@ -91,40 +133,45 @@ struct RemoteThumbnailView: View {
                 FileBadge(name: item.name, size: size)
             }
         }
-        .task(id: join(folder, item.name)) {
+        .task(id: "\(join(folder, item.name))|\(item.size)|\(item.stamp)") {
             await load()
         }
     }
 
     private func load() async {
         let remote = join(folder, item.name)
-        if let cached = cachedImageThumbnail(remote: remote, size: item.size, stamp: item.stamp, name: item.name) {
-            image = cached
-            return
-        }
-        guard photoTypes.contains(ext(item.name)) || ["mp4", "mov", "m4v"].contains(ext(item.name)) else { return }
+        let isPhoto = photoTypes.contains(ext(item.name))
+        let isVideoThumb = ["mp4", "mov", "m4v"].contains(ext(item.name))
+        guard isPhoto || isVideoThumb else { return }
+
         let key = cacheKey(remote: remote, size: item.size, stamp: item.stamp)
         let thumbDir = cacheDir.appendingPathComponent("thumbs")
         let thumbFile = thumbDir.appendingPathComponent(key + ".jpg")
-        if let saved = UIImage(contentsOfFile: thumbFile.path) {
-            image = saved
+
+        let existing: UIImage? = await Task.detached(priority: .utility) {
+            if let cached = cachedImageThumbnail(remote: remote, size: item.size, stamp: item.stamp, name: item.name) {
+                return cached
+            }
+            return UIImage(contentsOfFile: thumbFile.path)
+        }.value
+        if let existing {
+            image = existing
             return
         }
+        guard !Task.isCancelled else { return }
         guard let url = FTPStreamProxy.shared.url(remote: remote, size: item.size, name: item.name) else { return }
-        let loaded: UIImage? = await Task.detached(priority: .utility) {
-            thumbnailGate.wait()
-            defer { thumbnailGate.signal() }
-            if photoTypes.contains(ext(item.name)) {
-                var request = URLRequest(url: url)
-                request.setValue("bytes=0-1048575", forHTTPHeaderField: "Range")
-                request.timeoutInterval = 20
-                if let (data, _) = try? await URLSession.shared.data(for: request),
-                   let img = UIImage(data: data) {
-                    return img
-                }
-                if item.size <= 8 * 1024 * 1024,
-                   let (data, _) = try? await URLSession.shared.data(from: url) {
-                    return UIImage(data: data)
+
+        await thumbnailLimiter.acquire()
+        let loaded: UIImage? = await { () -> UIImage? in
+            if Task.isCancelled { return nil }
+            if isPhoto {
+                if item.size > 0 && item.size <= 8 * 1024 * 1024 {
+                    var req = URLRequest(url: url)
+                    req.timeoutInterval = 20
+                    if let (data, resp) = try? await URLSession.shared.data(for: req),
+                       (resp as? HTTPURLResponse)?.statusCode == 200 {
+                        return downsampleImageData(data, maxPixel: 200)
+                    }
                 }
                 return nil
             }
@@ -132,18 +179,22 @@ struct RemoteThumbnailView: View {
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 240, height: 240)
-            if let cg = try? generator.copyCGImage(at: CMTime(seconds: 1, preferredTimescale: 600), actualTime: nil) {
-                return UIImage(cgImage: cg)
+            if let result = try? await generator.image(at: .zero) {
+                return UIImage(cgImage: result.image)
             }
             return nil
-        }.value
-        guard let loaded else { return }
+        }()
+        await thumbnailLimiter.release()
+
+        guard !Task.isCancelled, let loaded else { return }
         image = loaded
-        try? FileManager.default.createDirectory(at: thumbDir, withIntermediateDirectories: true)
-        if let jpeg = loaded.jpegData(compressionQuality: 0.72) {
-            try? jpeg.write(to: thumbFile, options: .atomic)
+        Task.detached(priority: .background) {
+            try? FileManager.default.createDirectory(at: thumbDir, withIntermediateDirectories: true)
+            if let jpeg = loaded.jpegData(compressionQuality: 0.72) {
+                try? jpeg.write(to: thumbFile, options: .atomic)
+            }
+            pruneCacheIfNeeded()
         }
-        pruneCacheIfNeeded()
     }
 }
 
@@ -711,11 +762,15 @@ struct PDFViewer: UIViewRepresentable {
         context.coordinator.pdfView = view
         context.coordinator.onPageChange = onPageChange
         context.coordinator.onTap = onTap
-        context.coordinator.observer = NotificationCenter.default.addObserver(
+        let coord = context.coordinator
+        coord.observer = NotificationCenter.default.addObserver(
             forName: .PDFViewPageChanged, object: view, queue: .main
-        ) { [weak view] _ in
-            guard let v = view, let p = v.currentPage, let d = v.document else { return }
-            context.coordinator.onPageChange(d.index(for: p) + 1)
+        ) { [weak view, weak coord] _ in
+            guard let v = view, let coord, let p = v.currentPage, let d = v.document else { return }
+            let idx = d.index(for: p)
+            if idx != NSNotFound {
+                coord.onPageChange(idx + 1)
+            }
         }
         return view
     }
@@ -729,6 +784,13 @@ struct PDFViewer: UIViewRepresentable {
                 view.go(to: p)
                 self.jumpTarget = nil
             }
+        }
+    }
+
+    static func dismantleUIView(_ view: PDFView, coordinator: Coordinator) {
+        if let o = coordinator.observer {
+            NotificationCenter.default.removeObserver(o)
+            coordinator.observer = nil
         }
     }
 }
@@ -841,17 +903,81 @@ struct NoteConverter: UIViewRepresentable {
         private var missing = false
         private var step = "Starting"
         private var finished = false
+        private let workQueue = DispatchQueue(label: "note.convert")
+        private var zipData: Data?
 
         private func finish(_ error: String?) {
-            if finished { return }
-            finished = true
-            if let note = note, !pageSizes.isEmpty {
-                let dir = note.appendingPathExtension("svg2")
-                if let data = try? JSONEncoder().encode(pageSizes) {
-                    try? data.write(to: dir.appendingPathComponent("sizes.json"), options: .atomic)
+            DispatchQueue.main.async {
+                if self.finished { return }
+                self.finished = true
+                if let note = self.note, !self.pageSizes.isEmpty {
+                    let dir = note.appendingPathExtension("svg2")
+                    if let data = try? JSONEncoder().encode(self.pageSizes) {
+                        try? data.write(to: dir.appendingPathComponent("sizes.json"), options: .atomic)
+                    }
                 }
+                self.done(self.saved, error)
             }
-            done(saved, error)
+        }
+
+        private func extractZipEntry(named name: String, from data: Data) -> Data? {
+            let bytes = [UInt8](data)
+            func u16(_ o: Int) -> Int {
+                guard o + 1 < bytes.count else { return 0 }
+                return Int(bytes[o]) | (Int(bytes[o + 1]) << 8)
+            }
+            func u32(_ o: Int) -> Int {
+                guard o + 3 < bytes.count else { return 0 }
+                return Int(bytes[o]) | (Int(bytes[o + 1]) << 8) | (Int(bytes[o + 2]) << 16) | (Int(bytes[o + 3]) << 24)
+            }
+            guard bytes.count >= 22 else { return nil }
+            var end = bytes.count - 22
+            while end >= 0 && u32(end) != 0x06054b50 { end -= 1 }
+            guard end >= 0 else { return nil }
+            let totalEntries = u16(end + 10)
+            var p = u32(end + 16)
+            for _ in 0..<totalEntries {
+                guard p + 46 <= bytes.count, u32(p) == 0x02014b50 else { break }
+                let method = u16(p + 10)
+                let compSize = u32(p + 20)
+                let uncompSize = u32(p + 24)
+                let nameLen = u16(p + 28)
+                let extraLen = u16(p + 30)
+                let commentLen = u16(p + 32)
+                let localOffset = u32(p + 42)
+                guard p + 46 + nameLen <= bytes.count else { break }
+                let entryName = String(decoding: bytes[(p + 46)..<(p + 46 + nameLen)], as: UTF8.self)
+                if entryName == name {
+                    guard localOffset + 30 <= bytes.count else { return nil }
+                    let lNameLen = u16(localOffset + 26)
+                    let lExtraLen = u16(localOffset + 28)
+                    let start = localOffset + 30 + lNameLen + lExtraLen
+                    guard start + compSize <= bytes.count else { return nil }
+                    if method == 0 {
+                        return Data(bytes[start..<(start + compSize)])
+                    } else if method == 8 {
+                        var dstSize = max(uncompSize, compSize * 4, 4096)
+                        for _ in 0..<4 {
+                            var dst = Data(count: dstSize)
+                            let decoded = dst.withUnsafeMutableBytes { dstBuf -> Int in
+                                bytes.withUnsafeBytes { srcBuf in
+                                    let srcPtr = srcBuf.baseAddress!.assumingMemoryBound(to: UInt8.self).advanced(by: start)
+                                    let dstPtr = dstBuf.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                                    return compression_decode_buffer(dstPtr, dstSize, srcPtr, compSize, nil, COMPRESSION_ZLIB)
+                                }
+                            }
+                            if decoded > 0 && decoded < dstSize {
+                                dst.count = decoded
+                                return dst
+                            }
+                            dstSize *= 4
+                        }
+                    }
+                    return nil
+                }
+                p += 46 + nameLen + extraLen + commentLen
+            }
+            return nil
         }
 
         static let html = """
@@ -872,47 +998,18 @@ struct NoteConverter: UIViewRepresentable {
           const total = session.page_count;
           const { document: note, layout } = session.inspection();
           const media = note.metadata.media_manifest?.entries ?? [];
-          const dataURL = blob => new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = () => reject(reader.error);
-            reader.readAsDataURL(blob);
-          });
-          const zipEntry = async name => {
-            const v = new DataView(data.buffer), dec = new TextDecoder();
-            let end = data.length - 22;
-            while (end >= 0 && v.getUint32(end, true) !== 0x06054b50) end--;
-            if (end < 0) return null;
-            let p = v.getUint32(end + 16, true);
-            for (let n = v.getUint16(end + 10, true); n > 0; n--) {
-              const method = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true);
-              const len = v.getUint16(p + 28, true), local = v.getUint32(p + 42, true);
-              if (dec.decode(data.subarray(p + 46, p + 46 + len)) === name) {
-                const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
-                const raw = data.slice(start, start + size);
-                if (method === 0) return new Blob([raw]);
-                const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-                return await new Response(stream).blob();
-              }
-              p += 46 + len + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
-            }
-            return null;
-          };
-          const sent = new Set();
+          const sentIds = new Set();
           let missing = false;
           for (let i = 0; i < total; i++) {
             post('step:Drawing page ' + (i + 1) + ' of ' + total);
             const papers = [];
             for (const r of note.pages[layout.pages[i].source_page_index]?.background?.pdf_paper ?? []) {
               const file = media.find(e => e.bind_id === r.media_id)?.file_name;
-              if (file && !sent.has(file)) {
-                const blob = await zipEntry('media/' + file);
-                if (blob) {
-                  post('pdf:' + r.media_id + ':' + (await dataURL(blob)).split(',')[1]);
-                  sent.add(file);
-                }
+              if (file && !sentIds.has(r.media_id)) {
+                post('pdfref:' + r.media_id + ':' + file);
+                sentIds.add(r.media_id);
               }
-              if (!file || !sent.has(file)) { missing = true; continue; }
+              if (!file) { missing = true; continue; }
               const [left, top, right, bottom] = Object.values(r.rectangle)[0];
               papers.push([r.media_id, r.page_index, left, top, right - left, bottom - top]);
             }
@@ -930,7 +1027,11 @@ struct NoteConverter: UIViewRepresentable {
             var data: Data?
             var type = "text/html"
             if name == "index.html" { data = Data(Self.html.utf8) }
-            else if name == "note", let n = note { data = try? Data(contentsOf: n); type = "application/octet-stream" }
+            else if name == "note", let n = note {
+                if let cached = zipData { data = cached }
+                else if let loaded = try? Data(contentsOf: n) { zipData = loaded; data = loaded }
+                type = "application/octet-stream"
+            }
             else if let file = Bundle.main.url(forResource: name, withExtension: nil) {
                 data = try? Data(contentsOf: file)
                 type = name.hasSuffix(".wasm") ? "application/wasm" : "text/javascript"
@@ -947,9 +1048,9 @@ struct NoteConverter: UIViewRepresentable {
             finish("The note converter crashed, possibly out of memory.\nLast step: \(step)")
         }
 
-        private func addPaper(to svg: String) -> String {
+        private func addPaper(to svg: String, currentPapers: [[Double]]) -> String {
             var images = ""
-            for p in papers where p.count == 6 && p[4] > 0 && p[5] > 0 {
+            for p in currentPapers where p.count == 6 && p[4] > 0 && p[5] > 0 {
                 autoreleasepool {
                     guard let page = pdfs[Int(p[0])]?.page(at: Int(p[1])) else { missing = true; return }
                     let size = CGSize(width: 1400, height: 1400 * p[5] / p[4])
@@ -975,35 +1076,54 @@ struct NoteConverter: UIViewRepresentable {
         }
 
         func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+            if finished { return }
             let text = message.body as? String ?? ""
             if text.hasPrefix("step:") {
                 step = String(text.dropFirst(5))
                 progress(step)
-            } else if text.hasPrefix("pdf:") {
+            } else if text.hasPrefix("pdfref:") {
                 let fields = text.split(separator: ":", maxSplits: 2)
-                if fields.count == 3, let id = Int(fields[1]), let data = Data(base64Encoded: String(fields[2])) {
-                    pdfs[id] = PDFDocument(data: data)
+                if fields.count == 3, let id = Int(fields[1]) {
+                    let fileName = String(fields[2])
+                    workQueue.async {
+                        guard !self.finished else { return }
+                        if self.zipData == nil, let n = self.note { self.zipData = try? Data(contentsOf: n) }
+                        if let raw = self.zipData, let pdfData = self.extractZipEntry(named: "media/" + fileName, from: raw) {
+                            self.pdfs[id] = PDFDocument(data: pdfData)
+                        } else {
+                            self.missing = true
+                        }
+                    }
                 }
             } else if text.hasPrefix("paper:") {
-                papers = (try? JSONDecoder().decode([[Double]].self, from: Data(text.dropFirst(6).utf8))) ?? []
+                let decoded = (try? JSONDecoder().decode([[Double]].self, from: Data(text.dropFirst(6).utf8))) ?? []
+                workQueue.async { self.papers = decoded }
             } else if text.hasPrefix("page:") {
                 guard let note = note else {
                     return finish("A page couldn’t be read.\nLast step: \(step)")
                 }
-                do {
-                    let dir = note.appendingPathExtension("svg2")
-                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let svgURL = dir.appendingPathComponent("\(saved + 1).svg")
-                    try Data(addPaper(to: String(text.dropFirst(5))).utf8).write(to: svgURL)
-                    pageSizes.append(parseSVGSize(at: svgURL))
-                    saved += 1
-                } catch {
-                    finish("Couldn’t save a page: \(error.localizedDescription)")
+                let svgText = String(text.dropFirst(5))
+                workQueue.async {
+                    guard !self.finished else { return }
+                    do {
+                        let dir = note.appendingPathExtension("svg2")
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        let svgURL = dir.appendingPathComponent("\(self.saved + 1).svg")
+                        try Data(self.addPaper(to: svgText, currentPapers: self.papers).utf8).write(to: svgURL)
+                        self.pageSizes.append(parseSVGSize(at: svgURL))
+                        self.saved += 1
+                    } catch {
+                        self.finish("Couldn’t save a page: \(error.localizedDescription)")
+                    }
                 }
             } else if text == "done:" {
-                finish(missing ? "Some PDF pages couldn’t be drawn." : saved > 0 ? nil : "This note has no pages to show.")
+                workQueue.async {
+                    self.finish(self.missing ? "Some PDF pages couldn’t be drawn." : self.saved > 0 ? nil : "This note has no pages to show.")
+                }
             } else if text == "done:missing" {
-                finish("Some PDF pages couldn’t be drawn.")
+                workQueue.async {
+                    self.finish("Some PDF pages couldn’t be drawn.")
+                }
             } else {
                 finish("Couldn’t open this note.\n\(text.prefix(200))\nLast step: \(step)")
             }
@@ -1013,6 +1133,8 @@ struct NoteConverter: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> WKWebView {
+        // Clear any stale partial conversion output before starting fresh.
+        try? FileManager.default.removeItem(at: note.appendingPathExtension("svg2"))
         context.coordinator.note = note
         context.coordinator.done = done
         context.coordinator.progress = progress
@@ -1028,6 +1150,8 @@ struct NoteConverter: UIViewRepresentable {
     func updateUIView(_ view: WKWebView, context: Context) {}
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        view.stopLoading()
+        view.navigationDelegate = nil
         view.configuration.userContentController.removeScriptMessageHandler(forName: "out")
     }
 }

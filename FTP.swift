@@ -40,26 +40,36 @@ enum FTPEncryption: String, CaseIterable, Identifiable {
 private func ftpSSLRead(_ connection: SSLConnectionRef, _ data: UnsafeMutableRawPointer, _ dataLength: UnsafeMutablePointer<Int>) -> OSStatus {
     let fd = Int32(Int(bitPattern: connection))
     let wanted = dataLength.pointee
-    let count = recv(fd, data, wanted, 0)
-    if count > 0 {
-        dataLength.pointee = count
-        return count == wanted ? errSecSuccess : errSSLWouldBlock
+    while true {
+        let count = recv(fd, data, wanted, 0)
+        if count > 0 {
+            dataLength.pointee = count
+            return count == wanted ? errSecSuccess : errSSLWouldBlock
+        }
+        if count == 0 {
+            dataLength.pointee = 0
+            return errSSLClosedGraceful
+        }
+        if errno == EINTR { continue }
+        dataLength.pointee = 0
+        // Blocking sockets with SO_RCVTIMEO report EAGAIN/EWOULDBLOCK on real timeout.
+        return errSSLClosedAbort
     }
-    dataLength.pointee = 0
-    if count == 0 { return errSSLClosedGraceful }
-    return errno == EAGAIN || errno == EWOULDBLOCK ? errSSLWouldBlock : errSSLClosedAbort
 }
 
 private func ftpSSLWrite(_ connection: SSLConnectionRef, _ data: UnsafeRawPointer, _ dataLength: UnsafeMutablePointer<Int>) -> OSStatus {
     let fd = Int32(Int(bitPattern: connection))
     let wanted = dataLength.pointee
-    let count = send(fd, data, wanted, 0)
-    if count > 0 {
-        dataLength.pointee = count
-        return count == wanted ? errSecSuccess : errSSLWouldBlock
+    while true {
+        let count = send(fd, data, wanted, 0)
+        if count > 0 {
+            dataLength.pointee = count
+            return count == wanted ? errSecSuccess : errSSLWouldBlock
+        }
+        if count < 0 && errno == EINTR { continue }
+        dataLength.pointee = 0
+        return errSSLClosedAbort
     }
-    dataLength.pointee = 0
-    return errno == EAGAIN || errno == EWOULDBLOCK ? errSSLWouldBlock : errSSLClosedAbort
 }
 
 /// Blocking socket with optional TLS. SecureTransport is used because FTPES
@@ -89,28 +99,39 @@ final class FTPSocket {
         if allowSelfSigned {
             SSLSetSessionOption(context, .breakOnServerAuth, true)
         }
-        while true {
+        let deadline = Date().addingTimeInterval(30)
+        while Date() < deadline {
             let status = SSLHandshake(context)
             if status == errSecSuccess { return }
             if status == -9841 && allowSelfSigned { continue }
             if status == errSSLWouldBlock { continue }
             throw FTPError(text: "TLS handshake failed (\(status))")
         }
+        throw FTPError(text: "TLS handshake timed out")
     }
 
     func read(max: Int) throws -> Data {
         var chunk = [UInt8](repeating: 0, count: max)
         if let ssl {
-            var processed = 0
-            let status = SSLRead(ssl, &chunk, max, &processed)
-            if processed > 0 { return Data(chunk[0..<processed]) }
-            if status == errSSLClosedGraceful || status == errSSLClosedNoNotify { return Data() }
-            throw FTPError(text: "TLS receive failed (\(status))")
+            let deadline = Date().addingTimeInterval(35)
+            while true {
+                var processed = 0
+                let status = SSLRead(ssl, &chunk, max, &processed)
+                if processed > 0 { return Data(chunk[0..<processed]) }
+                if status == errSSLClosedGraceful || status == errSSLClosedNoNotify { return Data() }
+                if status == errSSLWouldBlock && Date() < deadline { continue }
+                throw FTPError(text: "TLS receive failed (\(status))")
+            }
         }
-        let count = recv(fd, &chunk, max, 0)
-        if count == 0 { return Data() }
-        if count < 0 { throw FTPError(text: "Receive: \(String(cString: strerror(errno)))") }
-        return Data(chunk[0..<count])
+        while true {
+            let count = recv(fd, &chunk, max, 0)
+            if count == 0 { return Data() }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw FTPError(text: "Receive: \(String(cString: strerror(errno)))")
+            }
+            return Data(chunk[0..<count])
+        }
     }
 
     func write(_ data: Data) throws {
@@ -325,24 +346,40 @@ final class FTP {
         case .pasv:
             let r = try command("PASV")
             try expect(r, [227])
-            let numbers = r.text.split { !$0.isNumber }.compactMap { Int($0) }
-            guard numbers.count >= 6 else { throw FTPError(text: "Invalid PASV reply: \(r.text)") }
-            let values = Array(numbers.suffix(6))
-            let ip = values[0..<4].map(String.init).joined(separator: ".")
-            let port = UInt16(clamping: values[4] * 256 + values[5])
-            data = try connectSocket(ip: ip, port: port)
+            let searchSlice: Substring
+            if let open = r.text.firstIndex(of: "("),
+               let close = r.text[r.text.index(after: open)...].firstIndex(of: ")") {
+                searchSlice = r.text[r.text.index(after: open)..<close]
+            } else {
+                searchSlice = Substring(r.text)
+            }
+            let values = searchSlice.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            guard values.count == 6, values.allSatisfy({ (0...255).contains($0) }) else {
+                throw FTPError(text: "Invalid PASV reply: \(r.text)")
+            }
+            let rawIP = values[0..<4].map(String.init).joined(separator: ".")
+            let connectIP = rawIP == "0.0.0.0" ? host : rawIP
+            let portVal = values[4] * 256 + values[5]
+            guard (1...65535).contains(portVal) else {
+                throw FTPError(text: "Invalid PASV port: \(r.text)")
+            }
+            data = try connectSocket(ip: connectIP, port: UInt16(portVal))
         case .epsv:
             let r = try command("EPSV")
             try expect(r, [229])
-            guard let open = r.text.firstIndex(of: "("), let close = r.text.lastIndex(of: ")") else {
+            guard let open = r.text.firstIndex(of: "("),
+                  let close = r.text[r.text.index(after: open)...].firstIndex(of: ")") else {
                 throw FTPError(text: "Invalid EPSV reply: \(r.text)")
             }
-            let inside = String(r.text[r.text.index(after: open)..<close])
-            let parts = inside.split(separator: "|", omittingEmptySubsequences: false)
-            guard parts.count >= 4, let portValue = Int(parts[3]) else {
+            let inside = r.text[r.text.index(after: open)..<close]
+            guard let delim = inside.first, let ascii = delim.asciiValue, (33...126).contains(ascii) else {
+                throw FTPError(text: "Invalid EPSV delimiter: \(r.text)")
+            }
+            let parts = inside.split(separator: delim, omittingEmptySubsequences: false)
+            guard parts.count == 5, let portValue = Int(parts[3]), (1...65535).contains(portValue) else {
                 throw FTPError(text: "Invalid EPSV reply: \(r.text)")
             }
-            data = try connectSocket(ip: host, port: UInt16(clamping: portValue))
+            data = try connectSocket(ip: host, port: UInt16(portValue))
         }
 
         if offset > 0 { try simple("REST \(offset)", [350]) }
@@ -384,7 +421,9 @@ final class FTP {
             }
             let name = String(line[line.index(after: space)...])
             let type = (facts["type"] ?? "").lowercased()
-            if name == "." || name == ".." || type == "cdir" || type == "pdir" { return nil }
+            if name.isEmpty || name == "." || name == ".." || name.contains("/") || name.contains("\0") || type == "cdir" || type == "pdir" {
+                return nil
+            }
             let link = type.contains("link")
             let m = facts["modify"] ?? ""
             let date = m.count >= 8 ? "\(m.prefix(4))-\(m.dropFirst(4).prefix(2))-\(m.dropFirst(6).prefix(2))" : ""
@@ -397,6 +436,10 @@ final class FTP {
         let file = try FileHandle(forWritingTo: url)
         defer { try? file.close() }
         var done = Int64(try file.seekToEnd())
+        if done > 0, let remoteSize = try? size(remote), done > remoteSize {
+            try file.truncate(atOffset: 0)
+            done = 0
+        }
         try transfer("RETR \(remote)", offset: done) { fd in
             try receive(fd) { d in
                 try file.write(contentsOf: d)
@@ -432,14 +475,26 @@ final class FTP {
     }
 
     func upload(_ url: URL, to remote: String, resume: Bool, progress: (Int64) throws -> Void) throws {
+        let localSize = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         var done: Int64 = 0
         if resume {
             let r = try command("SIZE \(remote)")
-            if r.code == 213 { done = Int64(r.text.dropFirst(4)) ?? 0 }
+            if r.code == 213,
+               let remoteSize = Int64(r.text.dropFirst(4).trimmingCharacters(in: .whitespacesAndNewlines)),
+               remoteSize >= 0 {
+                if remoteSize > localSize {
+                    throw FTPError(text: "Remote file is larger than local file; cannot resume safely.")
+                }
+                if remoteSize == localSize {
+                    try progress(localSize)
+                    return
+                }
+                done = remoteSize
+            }
         }
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
-        try file.seek(toOffset: UInt64(done))
+        if done > 0 { try file.seek(toOffset: UInt64(done)) }
         try transfer("\(done > 0 ? "APPE" : "STOR") \(remote)") { socket in
             while let d = try file.read(upToCount: 65536), !d.isEmpty {
                 try socket.write(d)
@@ -459,9 +514,16 @@ final class FTP {
     }
 
     func remove(_ item: Item, in folder: String) throws {
+        var seen = Set<String>()
+        try removeRec(item, in: folder, seen: &seen, depth: 0)
+    }
+
+    private func removeRec(_ item: Item, in folder: String, seen: inout Set<String>, depth: Int) throws {
+        guard depth < 64 else { throw FTPError(text: "Folder nesting too deep to delete safely.") }
         let p = join(folder, item.name)
         if item.isDir && !item.isLink {
-            for child in try list(p) { try remove(child, in: p) }
+            guard seen.insert(p).inserted else { return }
+            for child in try list(p) { try removeRec(child, in: p, seen: &seen, depth: depth + 1) }
             try simple("RMD \(p)", [250])
         } else {
             try simple("DELE \(p)", [250])

@@ -609,7 +609,6 @@ struct BrowseView: View {
         let count = item.isDir ? model.folderCount(for: full) : nil
         let starred = !item.isDir && store.isStarred(full)
         let pinned = item.isDir && store.isPinned(full)
-        let thumb = item.isDir ? nil : cachedImageThumbnail(remote: full, size: item.size, stamp: item.stamp, name: item.name)
         return HStack(spacing: 12) {
             if selecting {
                 Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
@@ -1324,13 +1323,14 @@ struct RouterFilesApp: App {
                     .tabItem { Label("Settings", systemImage: "gearshape") }
                     .tag(4)
             }
-            .safeAreaInset(edge: .bottom) {
-                MiniPlayerView()
-                    .padding(.bottom, 54)
+            .overlay(alignment: .bottom) {
+                if media.hasMedia && !media.isExpanded {
+                    MiniPlayerView()
+                        .padding(.bottom, 54)
+                }
             }
             .fullScreenCover(isPresented: $media.isExpanded) {
                 MediaPlayerView(queue: media.queue, startIndex: media.queueIndex, sessionOnly: true)
-                    .ignoresSafeArea(.all)
             }
             .environmentObject(model)
             .environmentObject(store)

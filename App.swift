@@ -2,7 +2,14 @@ import SwiftUI
 import UIKit
 import Security
 
-final class Flag { var on = false }
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _on = false
+    var on: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _on }
+        set { lock.lock(); _on = newValue; lock.unlock() }
+    }
+}
 
 struct Job: Identifiable {
     let id = UUID()
@@ -251,25 +258,38 @@ final class Model: ObservableObject {
 
     /// Recursively lists a remote folder and enqueues every nested file into matching subfolders under Downloads/.
     func downloadFolder(_ item: Item, in folder: String) {
+        guard !item.name.isEmpty, item.name != ".", item.name != "..", !item.name.contains("/") else {
+            error = "Invalid folder name."
+            return
+        }
         let remoteRoot = join(folder, item.name)
-        let localRoot = downloads.appendingPathComponent(item.name)
+        let localRoot = downloads.appendingPathComponent(item.name).standardizedFileURL
+        let rootPrefix = downloads.standardizedFileURL.path + "/"
+        guard localRoot.path.hasPrefix(rootPrefix) else {
+            error = "Invalid destination folder."
+            return
+        }
         browse.async {
             var found: [(remote: String, localDir: URL, size: Int64)] = []
-            func walk(_ remote: String, _ localDir: URL, _ ftp: FTP) throws {
+            var seen = Set<String>()
+            func walk(_ remote: String, _ localDir: URL, _ ftp: FTP, depth: Int) throws {
+                guard depth < 64, seen.insert(remote).inserted else { return }
+                let safeLocal = localDir.standardizedFileURL
+                guard safeLocal.path == localRoot.path || safeLocal.path.hasPrefix(localRoot.path + "/") else { return }
                 let children = try ftp.list(remote)
-                try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: safeLocal, withIntermediateDirectories: true)
                 for child in children {
                     let childRemote = join(remote, child.name)
                     if child.isDir && !child.isLink {
-                        try walk(childRemote, localDir.appendingPathComponent(child.name), ftp)
+                        try walk(childRemote, safeLocal.appendingPathComponent(child.name), ftp, depth: depth + 1)
                     } else if !child.isDir {
-                        found.append((remote: childRemote, localDir: localDir, size: child.size))
+                        found.append((remote: childRemote, localDir: safeLocal, size: child.size))
                     }
                 }
             }
             do {
                 try self.session { ftp in
-                    try walk(remoteRoot, localRoot, ftp)
+                    try walk(remoteRoot, localRoot, ftp, depth: 0)
                 }
                 DispatchQueue.main.async {
                     for f in found {

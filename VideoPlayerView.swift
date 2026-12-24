@@ -150,7 +150,6 @@ struct VideoPlayerView: View {
                 }
             }
         }
-        .ignoresSafeArea(.all)
         .statusBarHidden(!showControls)
         .persistentSystemOverlays(.hidden)
         .onAppear {
@@ -160,6 +159,11 @@ struct VideoPlayerView: View {
             hideTask?.cancel()
             burstTask?.cancel()
             hudHideTask?.cancel()
+            boostTask?.cancel()
+            if isBoosting2x {
+                controller.setRate(preBoostRate)
+                isBoosting2x = false
+            }
         }
         .onChange(of: controller.current) { val in
             if !isScrubbing { scrubValue = val }
@@ -185,14 +189,23 @@ struct VideoPlayerView: View {
                 }
                 .onLongPressGesture(minimumDuration: 0.38, pressing: { pressing in
                     guard !locked else { return }
-                    if pressing && !isBoosting2x {
-                        preBoostRate = controller.rate
-                        controller.setRate(2.0)
-                        Theme.haptic(.light)
-                        withAnimation(.easeOut(duration: 0.16)) { isBoosting2x = true }
-                    } else if !pressing && isBoosting2x {
-                        controller.setRate(preBoostRate)
-                        withAnimation(.easeOut(duration: 0.16)) { isBoosting2x = false }
+                    if pressing {
+                        boostTask?.cancel()
+                        boostTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 380_000_000)
+                            guard !Task.isCancelled, !isBoosting2x, !locked else { return }
+                            preBoostRate = controller.rate
+                            controller.setRate(2.0)
+                            Theme.haptic(.light)
+                            withAnimation(.easeOut(duration: 0.16)) { isBoosting2x = true }
+                        }
+                    } else {
+                        boostTask?.cancel()
+                        boostTask = nil
+                        if isBoosting2x {
+                            controller.setRate(preBoostRate)
+                            withAnimation(.easeOut(duration: 0.16)) { isBoosting2x = false }
+                        }
                     }
                 }, perform: {})
                 .gesture(
@@ -200,16 +213,25 @@ struct VideoPlayerView: View {
                         .onChanged { value in
                             guard !locked else { return }
                             guard abs(value.translation.height) > abs(value.translation.width) else { return }
-                            let delta = Float(-value.translation.height / max(260, size.height)) * 0.08
+                            let travel = Float(max(200, size.height * 0.65))
+                            let totalDelta = Float(-value.translation.height) / travel
                             if value.startLocation.x < size.width * 0.42 {
-                                let currentBright = Float(UIScreen.main.brightness)
-                                let nextBright = min(1, max(0, currentBright + delta))
+                                let base = dragStartBrightness ?? Float(UIScreen.main.brightness)
+                                if dragStartBrightness == nil { dragStartBrightness = base }
+                                let nextBright = min(1, max(0, base + totalDelta))
                                 UIScreen.main.brightness = CGFloat(nextBright)
                                 showHud(mode: "brightness", level: nextBright)
                             } else if value.startLocation.x > size.width * 0.58 {
-                                let nextVol = SystemVolumeBridge.shared.adjust(by: delta)
+                                let base = dragStartVolume ?? SystemVolumeBridge.shared.currentVolume
+                                if dragStartVolume == nil { dragStartVolume = base }
+                                let nextVol = min(1, max(0, base + totalDelta))
+                                SystemVolumeBridge.shared.setVolume(nextVol)
                                 showHud(mode: "volume", level: nextVol)
                             }
+                        }
+                        .onEnded { _ in
+                            dragStartBrightness = nil
+                            dragStartVolume = nil
                         }
                 )
         }
@@ -435,7 +457,7 @@ struct VideoPlayerView: View {
                         // VyseTV PhoneTools (Trimmed cleanly for Router Files)
                         HStack(spacing: 10) {
                             toolChip(
-                                icon: "gauge.with.needle",
+                                icon: "speedometer",
                                 label: String(format: "%.2g×", controller.rate),
                                 highlighted: abs(controller.rate - 1.0) > 0.01
                             ) {

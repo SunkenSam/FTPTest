@@ -187,7 +187,16 @@ final class FTPStreamProxy {
             return
         }
 
+        var rangeHeader: String?
+        for line in lines.dropFirst() {
+            if line.lowercased().hasPrefix("range:") {
+                rangeHeader = String(line.dropFirst("range:".count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+
         if entry.size <= 0 {
+            transferGate.wait()
+            defer { transferGate.signal() }
             do {
                 let ftp = FTP()
                 defer { ftp.quit() }
@@ -204,29 +213,41 @@ final class FTPStreamProxy {
             return
         }
 
-        var rangeHeader: String?
-        for line in lines.dropFirst() {
-            if line.lowercased().hasPrefix("range:") {
-                rangeHeader = String(line.dropFirst("range:".count)).trimmingCharacters(in: .whitespaces)
-            }
-        }
-
         var start: Int64 = 0
         var end: Int64 = entry.size - 1
         var partial = false
-        if let rangeHeader, rangeHeader.hasPrefix("bytes=") {
-            let spec = String(rangeHeader.dropFirst("bytes=".count)).split(separator: ",").first.map(String.init) ?? ""
-            let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        if let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes=") {
+            let spec = String(rangeHeader.dropFirst("bytes=".count)).split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+            let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
             if bounds.count == 2 {
-                if bounds[0].isEmpty, let suffix = Int64(bounds[1]), suffix > 0 {
+                if bounds[0].isEmpty {
+                    guard let suffix = Int64(bounds[1]), suffix > 0 else {
+                        send(fd, status: "416 Range Not Satisfiable", headers: ["Content-Range": "bytes */\(entry.size)"], body: Data())
+                        return
+                    }
                     start = max(0, entry.size - suffix)
                     end = entry.size - 1
                     partial = true
-                } else if let requestedStart = Int64(bounds[0]) {
+                } else {
+                    guard let requestedStart = Int64(bounds[0]) else {
+                        send(fd, status: "416 Range Not Satisfiable", headers: ["Content-Range": "bytes */\(entry.size)"], body: Data())
+                        return
+                    }
                     start = requestedStart
-                    end = bounds[1].isEmpty ? entry.size - 1 : min(entry.size - 1, Int64(bounds[1]) ?? entry.size - 1)
+                    if bounds[1].isEmpty {
+                        end = entry.size - 1
+                    } else {
+                        guard let requestedEnd = Int64(bounds[1]) else {
+                            send(fd, status: "416 Range Not Satisfiable", headers: ["Content-Range": "bytes */\(entry.size)"], body: Data())
+                            return
+                        }
+                        end = min(entry.size - 1, requestedEnd)
+                    }
                     partial = true
                 }
+            } else {
+                send(fd, status: "416 Range Not Satisfiable", headers: ["Content-Range": "bytes */\(entry.size)"], body: Data())
+                return
             }
         }
         guard start >= 0, start < entry.size, end >= start else {
@@ -251,29 +272,50 @@ final class FTPStreamProxy {
         if partial {
             headers["Content-Range"] = "bytes \(start)-\(end)/\(entry.size)"
         }
-        guard send(fd, status: partial ? "206 Partial Content" : "200 OK", headers: headers, body: Data()) else { return }
-        if method == "HEAD" { return }
+        if method == "HEAD" {
+            send(fd, status: partial ? "206 Partial Content" : "200 OK", headers: headers, body: Data())
+            return
+        }
 
         transferGate.wait()
         defer { transferGate.signal() }
+        var headersSent = false
         do {
             let ftp = FTP()
             defer { ftp.quit() }
             try ftp.open(host: entry.host, user: entry.user, password: entry.password)
             try ftp.stream(entry.remote, offset: start, maxBytes: length) { data in
-                self.sendAll(fd, data)
+                if !headersSent {
+                    headersSent = true
+                    guard self.send(fd, status: partial ? "206 Partial Content" : "200 OK", headers: headers, body: Data()) else {
+                        return false
+                    }
+                }
+                return self.sendAll(fd, data)
+            }
+            if !headersSent {
+                send(fd, status: "502 Bad Gateway", headers: [:], body: Data("Empty stream from router".utf8))
             }
         } catch {
+            if !headersSent {
+                send(fd, status: "502 Bad Gateway", headers: [:], body: Data(error.localizedDescription.utf8))
+            }
             return
         }
     }
 
     private func readRequest(_ fd: Int32) -> String? {
+        var tv = timeval(tv_sec: 15, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while data.count < 65536 {
             let count = recv(fd, &chunk, chunk.count, 0)
-            if count <= 0 { return nil }
+            if count == 0 { return nil }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
             data.append(contentsOf: chunk[0..<count])
             if data.range(of: Data("\r\n\r\n".utf8)) != nil {
                 return String(data: data, encoding: .utf8)
@@ -414,13 +456,17 @@ final class SystemVolumeBridge {
         AVAudioSession.sharedInstance().outputVolume
     }
 
+    func setVolume(_ value: Float) {
+        ensureAttached()
+        let clamped = min(1, max(0, value))
+        slider?.setValue(clamped, animated: false)
+        slider?.sendActions(for: .valueChanged)
+    }
+
     @discardableResult
     func adjust(by delta: Float) -> Float {
-        ensureAttached()
-        let base = slider?.value ?? currentVolume
-        let next = min(1, max(0, base + delta))
-        slider?.setValue(next, animated: false)
-        slider?.sendActions(for: .touchUpInside)
+        let next = min(1, max(0, currentVolume + delta))
+        setVolume(next)
         return next
     }
 }
@@ -601,7 +647,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
 
     func setSubtitleDelay(_ milliseconds: Int) {
         subtitleDelay = milliseconds
-        vlc.currentVideoSubTitleDelay = milliseconds
+        vlc.currentVideoSubTitleDelay = milliseconds * 1000
     }
 
     func setSubtitleScale(_ scale: Int) {
@@ -1074,12 +1120,16 @@ enum MediaPlayerHelper {
         return String(format: "%d:%02d", minutes, secs)
     }
 
+    private static let endTimeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm"
+        return fmt
+    }()
+
     static func endsAtText(remaining seconds: Double) -> String {
         guard seconds.isFinite && seconds > 10 else { return "" }
         let finish = Date().addingTimeInterval(seconds)
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm"
-        return "Ends \(fmt.string(from: finish))"
+        return "Ends \(endTimeFormatter.string(from: finish))"
     }
 }
 
@@ -1090,6 +1140,7 @@ struct MediaPlayerView: View {
     let startIndex: Int
     let sessionOnly: Bool
     @ObservedObject private var controller = MediaController.shared
+    @State private var didLockLandscape = false
 
     init(queue: [MediaQueueItem], startIndex: Int, sessionOnly: Bool = false) {
         self.queue = queue
@@ -1118,23 +1169,54 @@ struct MediaPlayerView: View {
                         .font(.subheadline)
                         .foregroundColor(.white)
                         .multilineTextAlignment(.center)
+                    HStack(spacing: 12) {
+                        Button("Retry") {
+                            if let item = controller.currentItem {
+                                controller.configure(url: item.url, title: item.title, isVideo: item.isVideo, resumeKey: item.resumeKey)
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 36)
+                        .background(Theme.sage, in: Capsule())
+
+                        Button("Close") {
+                            controller.close()
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 36)
+                        .background(Color.white.opacity(0.2), in: Capsule())
+                    }
                 }
                 .padding(20)
-                .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .padding(.horizontal, 28)
             }
         }
-        .ignoresSafeArea(.all)
         .onAppear {
             if !sessionOnly {
                 controller.setQueue(queue, startAt: startIndex)
             }
             if isVideo {
+                didLockLandscape = true
                 MediaPlayerHelper.setOrientation(.landscape)
             }
         }
+        .onChange(of: isVideo) { video in
+            if video {
+                didLockLandscape = true
+                MediaPlayerHelper.setOrientation(.landscape)
+            } else if didLockLandscape {
+                didLockLandscape = false
+                MediaPlayerHelper.setOrientation(.all)
+            }
+        }
         .onDisappear {
-            if isVideo {
+            if didLockLandscape || isVideo {
+                didLockLandscape = false
                 MediaPlayerHelper.setOrientation(.all)
             }
         }
@@ -1237,17 +1319,25 @@ struct MiniPlayerView: View {
 // MARK: - Artwork Color Extraction
 
 extension UIImage {
-    var averageColor: UIColor? {
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    private func renderAverageRGBA() -> [UInt8]? {
         guard let input = CIImage(image: self) else { return nil }
         let extent = input.extent
+        guard !extent.isEmpty, extent.isFinite else { return nil }
         guard let filter = CIFilter(name: "CIAreaAverage", parameters: [
             kCIInputImageKey: input,
             kCIInputExtentKey: CIVector(cgRect: extent)
         ]), let output = filter.outputImage else { return nil }
         var bitmap = [UInt8](repeating: 0, count: 4)
-        CIContext().render(output, toBitmap: &bitmap, rowBytes: 4,
-                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
-                           format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        Self.sharedCIContext.render(output, toBitmap: &bitmap, rowBytes: 4,
+                                    bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                                    format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        return bitmap
+    }
+
+    var averageColor: UIColor? {
+        guard let bitmap = renderAverageRGBA() else { return nil }
         let lift: (UInt8) -> CGFloat = { value in
             min(1, CGFloat(value) / 255 * 0.72 + 0.34)
         }
@@ -1255,16 +1345,7 @@ extension UIImage {
     }
 
     var darkDominantColor: UIColor? {
-        guard let input = CIImage(image: self) else { return nil }
-        let extent = input.extent
-        guard let filter = CIFilter(name: "CIAreaAverage", parameters: [
-            kCIInputImageKey: input,
-            kCIInputExtentKey: CIVector(cgRect: extent)
-        ]), let output = filter.outputImage else { return nil }
-        var bitmap = [UInt8](repeating: 0, count: 4)
-        CIContext().render(output, toBitmap: &bitmap, rowBytes: 4,
-                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
-                           format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        guard let bitmap = renderAverageRGBA() else { return nil }
         let darken: (UInt8) -> CGFloat = { value in
             max(0.04, CGFloat(value) / 255 * 0.32)
         }
