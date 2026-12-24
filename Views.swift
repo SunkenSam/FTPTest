@@ -1281,7 +1281,6 @@ struct SettingsView: View {
 
 // MARK: - App Entry Point
 
-@main
 final class AppDelegate: NSObject, UIApplicationDelegate {
     static var orientationLock: UIInterfaceOrientationMask = .all
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
@@ -1289,6 +1288,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
+@main
 struct RouterFilesApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = Model()
