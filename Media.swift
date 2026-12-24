@@ -485,7 +485,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
             current = Double(time) / 1000
         }
         isPlaying = vlc.isPlaying
-        if vlc.state == .playing {
+        if vlc.isPlaying || vlc.state == .playing {
             isBuffering = false
         }
         if pendingResume > 5, duration > 0 {
@@ -619,7 +619,7 @@ struct MediaPlayerView: View {
             } else {
                 audioBody
             }
-            if controller.isBuffering && controller.error.isEmpty {
+            if controller.isBuffering && !controller.isPlaying && controller.error.isEmpty {
                 VStack(spacing: 12) {
                     ProgressView().tint(Theme.sage).controlSize(.large)
                     Text("Streaming…")
