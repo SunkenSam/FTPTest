@@ -22,6 +22,9 @@ struct BrowseView: View {
     @State private var importing = false
     @State private var clash: [URL] = []
     @State private var viewing: Item?
+    @State private var searchEverywhere = false
+    @State private var shareURL: URL?
+    @State private var preparingShare = false
 
     private var browseFilters: [FileKind] { FileKind.allCases }
 
@@ -65,7 +68,81 @@ struct BrowseView: View {
                         breadcrumbBar
 
                         if showSearch {
-                            SearchField(text: $search, prompt: "Search this folder")
+                            VStack(spacing: 10) {
+                                SearchField(text: $search, prompt: searchEverywhere ? "Search whole router" : "Search this folder")
+                                HStack(spacing: 10) {
+                                    Picker("Search scope", selection: $searchEverywhere) {
+                                        Text("This folder").tag(false)
+                                        Text("Everywhere").tag(true)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    if searchEverywhere {
+                                        Button {
+                                            model.searchEverywhere(search)
+                                        } label: {
+                                            if model.searchingEverywhere {
+                                                ProgressView().tint(Theme.sage)
+                                            } else {
+                                                Text("Search")
+                                                    .font(.subheadline.weight(.semibold))
+                                            }
+                                        }
+                                        .disabled(search.trimmingCharacters(in: .whitespaces).isEmpty || model.searchingEverywhere)
+                                        .foregroundColor(Theme.sage)
+                                    }
+                                }
+                            }
+                        }
+
+                        if searchEverywhere && showSearch {
+                            if model.searchingEverywhere {
+                                HStack(spacing: 8) {
+                                    ProgressView().tint(Theme.sage)
+                                    Text("Searching router… \(model.searchHits.count) found")
+                                        .font(.caption)
+                                        .foregroundColor(Theme.softText)
+                                }
+                            }
+                            if !model.searchHits.isEmpty {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Theme.sectionTitle("Search results")
+                                    ForEach(Array(model.searchHits.enumerated()), id: \.offset) { _, hit in
+                                        Button {
+                                            if hit.item.isDir {
+                                                model.run(to: join(hit.folder, hit.item.name))
+                                            } else {
+                                                model.path = hit.folder
+                                                model.items = model.visited[hit.folder] ?? [hit.item]
+                                                if canView(hit.item.name) { viewing = hit.item }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 12) {
+                                                if hit.item.isDir {
+                                                    FolderIcon(name: hit.item.name, size: 40)
+                                                } else {
+                                                    RemoteThumbnailView(folder: hit.folder, item: hit.item, size: 42)
+                                                }
+                                                VStack(alignment: .leading, spacing: 3) {
+                                                    Text(hit.item.name)
+                                                        .font(.body.weight(.medium))
+                                                        .foregroundColor(Theme.text)
+                                                        .lineLimit(1)
+                                                    Text(hit.folder)
+                                                        .font(.caption)
+                                                        .foregroundColor(Theme.softText)
+                                                        .lineLimit(1)
+                                                }
+                                                Spacer()
+                                                Image(systemName: "chevron.right")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundColor(Theme.softText)
+                                            }
+                                            .softCard(padding: 10, cornerRadius: 16)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
                         }
 
                         filterChips
@@ -208,6 +285,9 @@ struct BrowseView: View {
             Button("Overwrite", role: .destructive) { clash.forEach(upload) }
             Button("Skip", role: .cancel) {}
         }
+        .sheet(item: $shareURL) { url in
+            ActivityView(items: [url])
+        }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             var existing: [URL] = []
@@ -224,6 +304,29 @@ struct BrowseView: View {
                 if access { url.stopAccessingSecurityScopedResource() }
             }
             clash = existing
+        }
+    }
+
+    private func prepareShare(_ item: Item) {
+        preparingShare = true
+        let remote = join(model.path, item.name)
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(item.name)
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try? FileManager.default.removeItem(at: destination)
+                try model.session { ftp in
+                    try ftp.download(remote, to: destination) { _ in }
+                }
+                DispatchQueue.main.async {
+                    preparingShare = false
+                    shareURL = destination
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    preparingShare = false
+                    model.error = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -463,7 +566,7 @@ struct BrowseView: View {
         let thumb = cachedImageThumbnail(remote: full, size: item.size, stamp: item.stamp, name: item.name)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
-                FileBadge(name: item.name, size: 44, thumbnail: thumb)
+                RemoteThumbnailView(folder: model.path, item: item, size: 52)
                 Spacer()
                 if selecting {
                     Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
@@ -517,7 +620,7 @@ struct BrowseView: View {
             if item.isDir {
                 FolderIcon(name: item.name, size: 40)
             } else {
-                FileBadge(name: item.name, size: 42, thumbnail: thumb)
+                RemoteThumbnailView(folder: model.path, item: item, size: 46)
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
@@ -579,6 +682,8 @@ struct BrowseView: View {
                       systemImage: store.isStarred(full) ? "star.slash" : "star")
             }
             Button { download(item) } label: { Label("Download", systemImage: "arrow.down.circle") }
+            Button { model.copyItem(item, in: model.path) } label: { Label("Duplicate", systemImage: "doc.on.doc") }
+            Button { prepareShare(item) } label: { Label(preparingShare ? "Preparing share…" : "Share / Open in…", systemImage: "square.and.arrow.up") }
         }
         Button {
             renaming = item
@@ -659,6 +764,18 @@ struct BrowseView: View {
             }
         }
     }
+}
+
+extension URL: @retroactive Identifiable {
+    public var id: String { absoluteString }
+}
+
+struct ActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 // MARK: - Transfers View
@@ -963,6 +1080,11 @@ struct SettingsView: View {
     @AppStorage("user") private var user = "admin"
     @AppStorage("theme") private var theme = 2
     @AppStorage("displayName") private var displayName = ""
+    @AppStorage("ftpPort") private var ftpPort = 0
+    @AppStorage("ftpTransferMode") private var ftpTransferMode = "PORT"
+    @AppStorage("ftpEncryption") private var ftpEncryption = "None"
+    @AppStorage("ftpAllowSelfSigned") private var ftpAllowSelfSigned = true
+    @AppStorage("cacheLimitMB") private var cacheLimitMB = 1024
     @State private var copied = false
 
     var body: some View {
@@ -989,6 +1111,43 @@ struct SettingsView: View {
                             fieldRow(label: "Password") {
                                 SecureField("Password", text: $model.password)
                                     .foregroundColor(Theme.text)
+                            }
+
+                            Divider().background(Theme.outline)
+                            fieldRow(label: "Port") {
+                                TextField("Auto", value: $ftpPort, format: .number)
+                                    .keyboardType(.numberPad)
+                                    .foregroundColor(Theme.text)
+                                Text(ftpPort == 0 ? (ftpEncryption == "FTPS" ? "990" : "21") : "")
+                                    .font(.caption)
+                                    .foregroundColor(Theme.softText)
+                            }
+                            Divider().background(Theme.outline)
+                            fieldRow(label: "Transfer") {
+                                Picker("Transfer mode", selection: $ftpTransferMode) {
+                                    ForEach(FTPTransferMode.allCases) { mode in
+                                        Text(mode.label).tag(mode.rawValue)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .tint(Theme.sage)
+                            }
+                            Divider().background(Theme.outline)
+                            fieldRow(label: "Encryption") {
+                                Picker("Encryption", selection: $ftpEncryption) {
+                                    ForEach(FTPEncryption.allCases) { mode in
+                                        Text(mode.label).tag(mode.rawValue)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .tint(Theme.sage)
+                            }
+                            if ftpEncryption != "None" {
+                                Divider().background(Theme.outline)
+                                Toggle("Allow self-signed certificate", isOn: $ftpAllowSelfSigned)
+                                    .font(.subheadline)
+                                    .foregroundColor(Theme.text)
+                                    .tint(Theme.sage)
                             }
                             Divider().background(Theme.outline)
                             Button {
@@ -1051,8 +1210,26 @@ struct SettingsView: View {
                     // Cache card
                     VStack(alignment: .leading, spacing: 12) {
                         Theme.sectionTitle("Cache")
-                        CacheRow()
-                            .softCard()
+                        VStack(spacing: 12) {
+                            CacheRow()
+                            Divider().background(Theme.outline)
+                            HStack {
+                                Text("Cache limit")
+                                    .font(.subheadline)
+                                    .foregroundColor(Theme.softText)
+                                Spacer()
+                                Picker("Cache limit", selection: $cacheLimitMB) {
+                                    Text("256 MB").tag(256)
+                                    Text("512 MB").tag(512)
+                                    Text("1 GB").tag(1024)
+                                    Text("2 GB").tag(2048)
+                                    Text("5 GB").tag(5120)
+                                }
+                                .pickerStyle(.menu)
+                                .tint(Theme.sage)
+                            }
+                        }
+                        .softCard()
                     }
 
                     // Diagnostics card
@@ -1104,8 +1281,17 @@ struct SettingsView: View {
 // MARK: - App Entry Point
 
 @main
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    static var orientationLock: UIInterfaceOrientationMask = .all
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        AppDelegate.orientationLock
+    }
+}
+
 struct RouterFilesApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = Model()
+    @ObservedObject private var media = MediaController.shared
     @StateObject private var store = Store()
     @AppStorage("theme") private var theme = 2
     @State private var tab = 0
@@ -1160,6 +1346,12 @@ struct RouterFilesApp: App {
                 SettingsView()
                     .tabItem { Label("Settings", systemImage: "gearshape") }
                     .tag(4)
+            }
+            .safeAreaInset(edge: .bottom) {
+                MiniPlayerView()
+            }
+            .fullScreenCover(isPresented: $media.isExpanded) {
+                MediaPlayerView(queue: media.queue, startIndex: media.queueIndex, sessionOnly: true)
             }
             .environmentObject(model)
             .environmentObject(store)
