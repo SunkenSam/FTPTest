@@ -59,6 +59,146 @@ func loadNotePageSizes(dir: URL, count: Int) -> [PageSize] {
     return sizes
 }
 
+
+/// iOS-style overlay scrollbar for the note web view. It appears while
+/// scrolling, fades out when the page is still, and can be long-pressed and
+/// dragged to scrub through the whole note.
+final class NoteScrollContainerView: UIView {
+    let webView: WKWebView
+    private let thumbHitArea = UIView()
+    private let thumb = UIView()
+    private var observations: [NSKeyValueObservation] = []
+    private var hideWorkItem: DispatchWorkItem?
+    private var isDraggingThumb = false
+
+    init(webView: WKWebView) {
+        self.webView = webView
+        super.init(frame: .zero)
+        backgroundColor = webView.backgroundColor
+        addSubview(webView)
+
+        thumb.backgroundColor = UIColor.white.withAlphaComponent(0.55)
+        thumb.layer.cornerRadius = 3
+        thumb.isUserInteractionEnabled = false
+        thumbHitArea.backgroundColor = .clear
+        thumbHitArea.addSubview(thumb)
+        addSubview(thumbHitArea)
+
+        webView.scrollView.showsVerticalScrollIndicator = false
+        webView.scrollView.showsHorizontalScrollIndicator = false
+        webView.scrollView.panGestureRecognizer.addTarget(self, action: #selector(scrollPanChanged(_:)))
+
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(thumbLongPressed(_:)))
+        longPress.minimumPressDuration = 0.22
+        longPress.allowableMovement = 10000
+        thumbHitArea.addGestureRecognizer(longPress)
+
+        observations = [
+            webView.scrollView.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+                self?.updateThumb(show: true)
+            },
+            webView.scrollView.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
+                self?.updateThumb(show: false)
+            }
+        ]
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        webView.frame = bounds
+        updateThumb(show: false)
+    }
+
+    func flashScrollbar() {
+        updateThumb(show: true)
+    }
+
+    @objc private func scrollPanChanged(_ gesture: UIPanGestureRecognizer) {
+        if gesture.state == .began || gesture.state == .changed {
+            updateThumb(show: true)
+        } else if gesture.state == .ended || gesture.state == .cancelled {
+            scheduleHide()
+        }
+    }
+
+    @objc private func thumbLongPressed(_ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            isDraggingThumb = true
+            hideWorkItem?.cancel()
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            UIView.animate(withDuration: 0.15) {
+                self.thumbHitArea.alpha = 1
+                self.thumb.backgroundColor = UIColor.white.withAlphaComponent(0.85)
+            }
+            scrub(to: gesture.location(in: self).y)
+        case .changed:
+            scrub(to: gesture.location(in: self).y)
+        case .ended, .cancelled, .failed:
+            isDraggingThumb = false
+            thumb.backgroundColor = UIColor.white.withAlphaComponent(0.55)
+            scheduleHide()
+        default:
+            break
+        }
+    }
+
+    private func scrub(to y: CGFloat) {
+        let scrollView = webView.scrollView
+        let viewport = scrollView.bounds.height
+        let contentHeight = scrollView.contentSize.height
+        guard contentHeight > viewport, bounds.height > 0 else { return }
+        let fraction = min(1, max(0, y / bounds.height))
+        let maxOffset = contentHeight - viewport
+        scrollView.setContentOffset(CGPoint(x: 0, y: fraction * maxOffset), animated: false)
+        updateThumb(show: true)
+    }
+
+    private func updateThumb(show: Bool) {
+        let scrollView = webView.scrollView
+        let viewport = scrollView.bounds.height
+        let contentHeight = scrollView.contentSize.height
+        guard bounds.width > 0, bounds.height > 0, viewport > 0, contentHeight > viewport else {
+            thumbHitArea.isHidden = true
+            return
+        }
+        thumbHitArea.isHidden = false
+        let trackHeight = bounds.height - 16
+        let thumbHeight = max(44, trackHeight * viewport / contentHeight)
+        let maxOffset = contentHeight - viewport
+        let fraction = min(1, max(0, scrollView.contentOffset.y / maxOffset))
+        let thumbY = 8 + fraction * (trackHeight - thumbHeight)
+        thumbHitArea.frame = CGRect(x: bounds.width - 30, y: thumbY, width: 30, height: thumbHeight)
+        let pillWidth: CGFloat = isDraggingThumb ? 10 : 6
+        thumb.frame = CGRect(x: 30 - pillWidth - 3, y: 0, width: pillWidth, height: thumbHeight)
+        thumb.layer.cornerRadius = pillWidth / 2
+
+        if show || isDraggingThumb {
+            hideWorkItem?.cancel()
+            UIView.animate(withDuration: 0.15) {
+                self.thumbHitArea.alpha = 1
+            }
+            if !isDraggingThumb {
+                scheduleHide()
+            }
+        }
+    }
+
+    private func scheduleHide() {
+        hideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isDraggingThumb else { return }
+            UIView.animate(withDuration: 0.35) {
+                self.thumbHitArea.alpha = 0
+            }
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1, execute: work)
+    }
+}
+
 /// Single-WKWebView continuous vertical scrolling viewer for .sdocx SVG pages.
 /// Uses IntersectionObserver to lazily load visible + adjacent pages and unload distant ones.
 struct NoteScrollView: UIViewRepresentable {
@@ -234,7 +374,7 @@ struct NoteScrollView: UIViewRepresentable {
         """
     }
 
-    func makeUIView(context: Context) -> WKWebView {
+    func makeUIView(context: Context) -> NoteScrollContainerView {
         let config = WKWebViewConfiguration()
         config.userContentController.add(context.coordinator, name: "page")
         config.userContentController.add(context.coordinator, name: "tap")
@@ -252,10 +392,15 @@ struct NoteScrollView: UIViewRepresentable {
         let htmlURL = dir.appendingPathComponent("scroll.html")
         try? buildHTML().write(to: htmlURL, atomically: true, encoding: .utf8)
         view.loadFileURL(htmlURL, allowingReadAccessTo: dir)
-        return view
+        let container = NoteScrollContainerView(webView: view)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            container.flashScrollbar()
+        }
+        return container
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {
+    func updateUIView(_ container: NoteScrollContainerView, context: Context) {
+        let view = container.webView
         context.coordinator.onPageChange = onPageChange
         context.coordinator.onTap = onTap
         if let target = jumpTarget {
@@ -266,8 +411,8 @@ struct NoteScrollView: UIViewRepresentable {
         }
     }
 
-    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
-        view.configuration.userContentController.removeScriptMessageHandler(forName: "page")
-        view.configuration.userContentController.removeScriptMessageHandler(forName: "tap")
+    static func dismantleUIView(_ container: NoteScrollContainerView, coordinator: Coordinator) {
+        container.webView.configuration.userContentController.removeScriptMessageHandler(forName: "page")
+        container.webView.configuration.userContentController.removeScriptMessageHandler(forName: "tap")
     }
 }

@@ -1,12 +1,11 @@
 import SwiftUI
 import UIKit
 import AVFoundation
-import AVKit
 import MediaPlayer
-import Combine
+import MobileVLCKit
 
-let audioTypes: Set<String> = ["mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac"]
-let videoTypes: Set<String> = ["mp4", "mov", "m4v", "3gp", "3gpp"]
+let audioTypes: Set<String> = ["mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac", "ogg", "oga", "opus", "wma", "mka", "ape", "mp2", "amr", "awb", "dts", "ac3", "eac3", "m4b", "aax"]
+let videoTypes: Set<String> = ["mp4", "mov", "m4v", "3gp", "3gpp", "mkv", "webm", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "ogv", "divx", "vob", "rm", "rmvb", "asf", "f4v"]
 let mediaTypes: Set<String> = audioTypes.union(videoTypes)
 
 func isAudioFile(_ name: String) -> Bool { audioTypes.contains(ext(name)) }
@@ -25,6 +24,18 @@ private func mediaContentType(_ name: String) -> String {
     case "flac": return "audio/flac"
     case "aif", "aiff": return "audio/aiff"
     case "caf": return "audio/x-caf"
+    case "mkv": return "video/x-matroska"
+    case "webm": return "video/webm"
+    case "avi": return "video/x-msvideo"
+    case "wmv": return "video/x-ms-wmv"
+    case "flv": return "video/x-flv"
+    case "ts", "m2ts", "mts": return "video/mp2t"
+    case "mpg", "mpeg": return "video/mpeg"
+    case "ogv": return "video/ogg"
+    case "ogg", "oga": return "audio/ogg"
+    case "opus": return "audio/opus"
+    case "wma": return "audio/x-ms-wma"
+    case "mka": return "audio/x-matroska"
     default: return "application/octet-stream"
     }
 }
@@ -49,7 +60,7 @@ final class FTPStreamProxy {
     private var entryOrder: [String] = []
     private var serverFD: Int32 = -1
     private var port: UInt16 = 0
-    private let transferGate = DispatchSemaphore(value: 2)
+    private let transferGate = DispatchSemaphore(value: 4)
 
     private init() {}
 
@@ -306,8 +317,7 @@ final class FTPStreamProxy {
     }
 }
 
-final class MediaController: ObservableObject {
-    @Published var player: AVPlayer?
+final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published var isPlaying = false
     @Published var isBuffering = true
     @Published var current: Double = 0
@@ -322,13 +332,22 @@ final class MediaController: ObservableObject {
     var onNext: (() -> Void)?
     var onPrevious: (() -> Void)?
 
-    private var item: AVPlayerItem?
-    private var timeObserver: Any?
-    private var endObserver: NSObjectProtocol?
-    private var cancellables = Set<AnyCancellable>()
+    private let vlc = VLCMediaPlayer()
+    private var timer: Timer?
     private var resumeKey = ""
+    private var pendingResume: Double = 0
     private var lastSavedSecond = -1
     private var isVideo = false
+    private var didEnd = false
+
+    override init() {
+        super.init()
+        vlc.delegate = self
+    }
+
+    func attachDrawable(_ view: UIView) {
+        vlc.drawable = view
+    }
 
     func configure(url: URL, title: String, isVideo: Bool, resumeKey: String) {
         stop(savePosition: true)
@@ -341,6 +360,8 @@ final class MediaController: ObservableObject {
         self.isBuffering = true
         self.isVideo = isVideo
         self.resumeKey = resumeKey
+        self.pendingResume = UserDefaults.standard.double(forKey: resumeKey)
+        self.didEnd = false
         lastSavedSecond = -1
 
         do {
@@ -351,39 +372,29 @@ final class MediaController: ObservableObject {
             self.error = error.localizedDescription
         }
 
-        let asset = AVURLAsset(url: url)
-        let playerItem = AVPlayerItem(asset: asset)
-        playerItem.preferredForwardBufferDuration = isVideo ? 30 : 20
-        item = playerItem
-
-        let player = AVPlayer(playerItem: playerItem)
-        player.automaticallyWaitsToMinimizeStalling = true
-        player.actionAtItemEnd = .pause
-        self.player = player
-
-        observe(playerItem)
-        loadMetadata(asset)
+        let media = VLCMedia(url: url)
+        media.addOptions([
+            "network-caching": 3000,
+            "http-reconnect": true
+        ])
+        vlc.media = media
+        vlc.rate = rate
         installRemoteCommands()
-
-        let saved = UserDefaults.standard.double(forKey: resumeKey)
-        if saved > 5 {
-            player.seek(to: CMTime(seconds: saved, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-            current = saved
-        }
+        startTimer()
         play()
     }
 
     func play() {
-        guard let player else { return }
-        player.rate = rate
+        vlc.play()
+        vlc.rate = rate
         isPlaying = true
         updateNowPlaying()
     }
 
     func pause() {
-        player?.pause()
+        vlc.pause()
         isPlaying = false
-        savePosition()
+        savePosition(force: true)
         updateNowPlaying()
     }
 
@@ -394,11 +405,8 @@ final class MediaController: ObservableObject {
     func seek(to seconds: Double) {
         let target = min(max(0, seconds), max(0, duration))
         current = target
-        player?.seek(
-            to: CMTime(seconds: target, preferredTimescale: 600),
-            toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
-            toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600)
-        )
+        pendingResume = 0
+        vlc.time = VLCTime(int: Int32(target * 1000))
         savePosition(force: true)
         updateNowPlaying()
     }
@@ -409,120 +417,100 @@ final class MediaController: ObservableObject {
 
     func setRate(_ newRate: Float) {
         rate = newRate
-        if isPlaying { player?.rate = newRate }
+        vlc.rate = newRate
         updateNowPlaying()
     }
 
     func stop(savePosition shouldSave: Bool = false) {
         if shouldSave { savePosition(force: true) }
-        if let timeObserver, let player {
-            player.removeTimeObserver(timeObserver)
-        }
-        timeObserver = nil
-        if let endObserver {
-            NotificationCenter.default.removeObserver(endObserver)
-            self.endObserver = nil
-        }
-        cancellables.removeAll()
-        player?.pause()
-        player = nil
-        item = nil
+        timer?.invalidate()
+        timer = nil
+        vlc.stop()
         isPlaying = false
     }
 
-    private func observe(_ playerItem: AVPlayerItem) {
-        playerItem.publisher(for: \.status)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
-                guard let self else { return }
-                if status == .readyToPlay {
-                    let seconds = CMTimeGetSeconds(playerItem.duration)
-                    if seconds.isFinite && seconds > 0 { self.duration = seconds }
-                    self.isBuffering = false
-                    self.updateNowPlaying()
-                } else if status == .failed {
-                    self.isBuffering = false
-                    self.isPlaying = false
-                    self.error = playerItem.error?.localizedDescription ?? "This media file can’t be played."
-                }
-            }
-            .store(in: &cancellables)
-
-        playerItem.publisher(for: \.isPlaybackLikelyToKeepUp)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] likely in
-                if likely { self?.isBuffering = false }
-            }
-            .store(in: &cancellables)
-
-        playerItem.publisher(for: \.isPlaybackBufferEmpty)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] empty in
-                if empty { self?.isBuffering = true }
-            }
-            .store(in: &cancellables)
-
-        if let player {
-            timeObserver = player.addPeriodicTimeObserver(
-                forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
-                queue: .main
-            ) { [weak self] time in
-                guard let self else { return }
-                let seconds = CMTimeGetSeconds(time)
-                if seconds.isFinite { self.current = max(0, seconds) }
-                if let itemDuration = self.item?.duration {
-                    let total = CMTimeGetSeconds(itemDuration)
-                    if total.isFinite && total > 0 { self.duration = total }
-                }
-                self.isPlaying = (self.player?.rate ?? 0) > 0
-                self.savePosition()
-            }
-        }
-
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: playerItem,
-            queue: .main
-        ) { [weak self] _ in
+    func mediaPlayerStateChanged(_ aNotification: Notification) {
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.isPlaying = false
-            if !self.resumeKey.isEmpty {
-                UserDefaults.standard.removeObject(forKey: self.resumeKey)
+            switch self.vlc.state {
+            case .playing:
+                self.isPlaying = true
+                self.isBuffering = false
+            case .paused:
+                self.isPlaying = false
+                self.isBuffering = false
+            case .buffering, .opening:
+                self.isBuffering = true
+            case .ended:
+                self.isPlaying = false
+                self.isBuffering = false
+                if !self.didEnd {
+                    self.didEnd = true
+                    if !self.resumeKey.isEmpty {
+                        UserDefaults.standard.removeObject(forKey: self.resumeKey)
+                    }
+                    self.onEnded?()
+                }
+            case .error:
+                self.isPlaying = false
+                self.isBuffering = false
+                self.error = "VLC couldn’t play this file."
+            default:
+                break
             }
-            self.updateNowPlaying()
-            self.onEnded?()
+            self.refresh()
         }
     }
 
-    private func loadMetadata(_ asset: AVURLAsset) {
-        asset.loadValuesAsynchronously(forKeys: ["duration", "commonMetadata"]) { [weak self] in
-            let metadata = asset.commonMetadata
-            var loadedTitle: String?
-            var loadedArtist: String?
-            var loadedArtwork: UIImage?
-            for entry in metadata {
-                switch entry.commonKey {
-                case .commonKeyTitle:
-                    loadedTitle = entry.stringValue
-                case .commonKeyArtist:
-                    loadedArtist = entry.stringValue
-                case .commonKeyArtwork:
-                    if let data = entry.dataValue {
-                        loadedArtwork = UIImage(data: data)
-                    }
-                default:
-                    break
-                }
+    func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.refresh()
+        }
+    }
+
+    private func startTimer() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    private func refresh() {
+        let length = vlc.media?.length.intValue ?? 0
+        if length > 0 {
+            duration = Double(length) / 1000
+        }
+        let time = vlc.time.intValue
+        if time >= 0 {
+            current = Double(time) / 1000
+        }
+        isPlaying = vlc.isPlaying
+        if vlc.state == .playing {
+            isBuffering = false
+        }
+        if pendingResume > 5, duration > 0 {
+            let target = pendingResume
+            pendingResume = 0
+            if target < duration - 10 {
+                seek(to: target)
             }
-            let seconds = CMTimeGetSeconds(asset.duration)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if let loadedTitle, !loadedTitle.isEmpty { self.title = loadedTitle }
-                if let loadedArtist { self.artist = loadedArtist }
-                if let loadedArtwork { self.artwork = loadedArtwork }
-                if seconds.isFinite && seconds > 0 { self.duration = seconds }
-                self.updateNowPlaying()
-            }
+        }
+        loadMetadataIfNeeded()
+        savePosition()
+    }
+
+    private func loadMetadataIfNeeded() {
+        guard let metadata = vlc.media?.metaDictionary else { return }
+        if let value = metadata[VLCMetaInformationTitle] as? String, !value.isEmpty {
+            title = value
+        }
+        if let value = metadata[VLCMetaInformationArtist] as? String {
+            artist = value
+        }
+        if artwork == nil, let value = metadata[VLCMetaInformationArtworkURL] as? String,
+           let url = URL(string: value), url.isFileURL,
+           let data = try? Data(contentsOf: url) {
+            artwork = UIImage(data: data)
         }
     }
 
@@ -594,6 +582,21 @@ final class MediaController: ObservableObject {
     }
 }
 
+private struct VLCVideoView: UIViewRepresentable {
+    let controller: MediaController
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .black
+        controller.attachDrawable(view)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        controller.attachDrawable(view)
+    }
+}
+
 struct MediaPlayerView: View {
     let url: URL
     let title: String
@@ -658,13 +661,9 @@ struct MediaPlayerView: View {
     private var videoBody: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 64)
-            if let player = controller.player {
-                VideoPlayer(player: player)
-                    .aspectRatio(16 / 9, contentMode: .fit)
-                    .background(Color.black)
-            } else {
-                Color.black.aspectRatio(16 / 9, contentMode: .fit)
-            }
+            VLCVideoView(controller: controller)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .background(Color.black)
             Spacer()
             mediaControls
                 .padding(.horizontal, Theme.screenPadding)

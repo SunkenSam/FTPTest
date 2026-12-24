@@ -98,8 +98,8 @@ enum FileKind: String, CaseIterable, Identifiable {
 
     static let docExts: Set<String> = ["pdf", "doc", "docx", "txt", "md", "rtf", "xls", "xlsx", "csv", "ppt", "pptx"]
     static let imageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "gif", "webp"]
-    static let videoExts: Set<String> = ["mp4", "mov", "m4v", "3gp", "3gpp"]
-    static let audioExts: Set<String> = ["mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac"]
+    static let videoExts: Set<String> = ["mp4", "mov", "m4v", "3gp", "3gpp", "mkv", "webm", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "ogv", "divx", "vob", "rm", "rmvb", "asf", "f4v"]
+    static let audioExts: Set<String> = ["mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac", "ogg", "oga", "opus", "wma", "mka", "ape", "mp2", "amr", "awb", "dts", "ac3", "eac3", "m4b", "aax"]
     static let noteExts: Set<String> = ["sdocx"]
 
     static func matches(name: String, isDir: Bool, filter: FileKind, isStarred: Bool = false) -> Bool {
@@ -237,9 +237,9 @@ struct FileBadge: View {
             return ("note.text", Theme.butter)
         case "jpg", "jpeg", "png", "heic", "gif", "webp":
             return ("photo.fill", Theme.sky)
-        case "mp4", "mov", "m4v", "3gp", "3gpp":
+        case "mp4", "mov", "m4v", "3gp", "3gpp", "mkv", "webm", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "ogv", "divx", "vob", "rm", "rmvb", "asf", "f4v":
             return ("play.rectangle.fill", Theme.peach)
-        case "mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac":
+        case "mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac", "ogg", "oga", "opus", "wma", "mka", "ape", "mp2", "amr", "awb", "dts", "ac3", "eac3", "m4b", "aax":
             return ("music.note", Theme.sage)
         case "zip", "rar", "7z", "tar", "gz":
             return ("shippingbox.fill", Theme.peach)
