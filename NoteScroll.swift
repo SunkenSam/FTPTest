@@ -42,6 +42,7 @@ func parseSVGSize(at url: URL) -> PageSize {
 }
 
 func loadNotePageSizes(dir: URL, count: Int) -> [PageSize] {
+    guard count > 0 else { return [] }
     let sizesURL = dir.appendingPathComponent("sizes.json")
     if let data = try? Data(contentsOf: sizesURL),
        let saved = try? JSONDecoder().decode([PageSize].self, from: data),
@@ -50,7 +51,7 @@ func loadNotePageSizes(dir: URL, count: Int) -> [PageSize] {
     }
     var sizes: [PageSize] = []
     sizes.reserveCapacity(count)
-    for i in 1...max(1, count) {
+    for i in 1...count {
         sizes.append(parseSVGSize(at: dir.appendingPathComponent("\(i).svg")))
     }
     if let data = try? JSONEncoder().encode(sizes) {
@@ -468,7 +469,7 @@ struct NoteScrollView: UIViewRepresentable {
               } else {
                 if (el.firstChild) {
                   const img = el.firstChild;
-                  img.src = '';
+                  img.removeAttribute('src');
                   el.removeChild(img);
                 }
               }
@@ -477,7 +478,7 @@ struct NoteScrollView: UIViewRepresentable {
           pages.forEach(p => io.observe(p));
         }
 
-        buildObserver(1600);
+        buildObserver(1200);
 
         function currentVisiblePage() {
           const mid = window.innerHeight * 0.4;
@@ -505,24 +506,33 @@ struct NoteScrollView: UIViewRepresentable {
           }
         }
 
+        let overviewRAF = null;
+        let pendingOverview = null;
         window.setOverviewScale = (scale, anchorPage) => {
-          const s = Math.max(0.28, Math.min(1.0, Number(scale) || 1.0));
-          const anchor = anchorPage || currentVisiblePage();
-          const prevCols = currentOverviewScale < 0.42 ? 3 : (currentOverviewScale < 0.62 ? 2 : 1);
-          const nextCols = s < 0.42 ? 3 : (s < 0.62 ? 2 : 1);
-          currentOverviewScale = s;
-          document.documentElement.style.setProperty('--overview-scale', s.toFixed(4));
-          document.documentElement.style.setProperty('--cols', String(nextCols));
-          document.body.classList.toggle('is-overview', s < 0.99);
-          document.body.classList.toggle('is-grid', nextCols > 1);
-          if (prevCols !== nextCols) {
-            buildObserver(nextCols > 1 ? 2600 : 1600);
-          }
-          const el = pages[Math.max(0, Math.min(pages.length - 1, anchor - 1))];
-          if (el) {
-            el.scrollIntoView({ behavior: 'auto', block: 'center' });
-          }
-          reportVisiblePage();
+          pendingOverview = { scale, anchorPage };
+          if (overviewRAF) return;
+          overviewRAF = requestAnimationFrame(() => {
+            overviewRAF = null;
+            const { scale: rawScale, anchorPage: reqAnchor } = pendingOverview || {};
+            pendingOverview = null;
+            const s = Math.max(0.28, Math.min(1.0, Number(rawScale) || 1.0));
+            const anchor = reqAnchor || currentVisiblePage();
+            const prevCols = currentOverviewScale < 0.42 ? 3 : (currentOverviewScale < 0.62 ? 2 : 1);
+            const nextCols = s < 0.42 ? 3 : (s < 0.62 ? 2 : 1);
+            currentOverviewScale = s;
+            document.documentElement.style.setProperty('--overview-scale', s.toFixed(4));
+            document.documentElement.style.setProperty('--cols', String(nextCols));
+            document.body.classList.toggle('is-overview', s < 0.99);
+            document.body.classList.toggle('is-grid', nextCols > 1);
+            if (prevCols !== nextCols) {
+              buildObserver(nextCols > 1 ? 900 : 1200);
+            }
+            if (reqAnchor) {
+              const el = pages[Math.max(0, Math.min(pages.length - 1, anchor - 1))];
+              if (el) el.scrollIntoView({ behavior: 'auto', block: 'center' });
+            }
+            reportVisiblePage();
+          });
         };
 
         let scrollTimer = null;
@@ -542,16 +552,24 @@ struct NoteScrollView: UIViewRepresentable {
           }
         };
 
-        // Single tap: in overview mode, tap a page to zoom straight back into it; otherwise toggle chrome.
-        let startX = 0, startY = 0, startT = 0;
+        // Single tap: ignore lifts after multi-touch pinch gestures; in overview zoom back in; otherwise toggle chrome.
+        let startX = 0, startY = 0, startT = 0, hadMultiTouch = false;
         document.addEventListener('touchstart', (e) => {
-          if (e.touches.length === 1) {
+          if (e.touches.length > 1) {
+            hadMultiTouch = true;
+            return;
+          }
+          if (e.touches.length === 1 && !hadMultiTouch) {
             startX = e.touches[0].clientX;
             startY = e.touches[0].clientY;
             startT = Date.now();
           }
         }, { passive: true });
+        document.addEventListener('touchcancel', () => { hadMultiTouch = true; }, { passive: true });
         document.addEventListener('touchend', (e) => {
+          const wasMulti = hadMultiTouch;
+          if (e.touches.length === 0) hadMultiTouch = false;
+          if (wasMulti) return;
           if (e.changedTouches.length === 1 && Date.now() - startT < 260) {
             const dx = Math.abs(e.changedTouches[0].clientX - startX);
             const dy = Math.abs(e.changedTouches[0].clientY - startY);

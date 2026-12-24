@@ -34,7 +34,7 @@ enum LyricsParser {
         let text = String(decoding: data, as: UTF8.self)
         let ext = (filename as NSString).pathExtension.lowercased()
         let raw: [LyricLine]
-        if ext == "ttml" || text.contains("<tt") || text.contains("http://www.w3.org/ns/ttml") {
+        if ext == "ttml" || text.contains("<?xml") || text.contains("<tt ") || text.contains("<tt>") || text.contains("<tt\n") || text.contains("http://www.w3.org/ns/ttml") {
             raw = TTMLParser().parse(data: data)
         } else {
             raw = parseLRC(text)
@@ -45,20 +45,23 @@ enum LyricsParser {
     static func parseTimestamp(_ value: String) -> Double? {
         let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: ",", with: ".")
+        let result: Double?
         if clean.hasSuffix("ms"), let number = Double(clean.dropLast(2)) {
-            return number / 1000.0
+            result = number / 1000.0
+        } else if clean.hasSuffix("s"), let number = Double(clean.dropLast()) {
+            result = number
+        } else {
+            let parts = clean.split(separator: ":").map(String.init)
+            if parts.count == 3, let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]) {
+                result = h * 3600 + m * 60 + s
+            } else if parts.count == 2, let m = Double(parts[0]), let s = Double(parts[1]) {
+                result = m * 60 + s
+            } else {
+                result = Double(clean)
+            }
         }
-        if clean.hasSuffix("s"), let number = Double(clean.dropLast()) {
-            return number
-        }
-        let parts = clean.split(separator: ":").map(String.init)
-        if parts.count == 3, let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]) {
-            return h * 3600 + m * 60 + s
-        }
-        if parts.count == 2, let m = Double(parts[0]), let s = Double(parts[1]) {
-            return m * 60 + s
-        }
-        return Double(clean)
+        guard let v = result, v.isFinite, v >= 0 else { return nil }
+        return v
     }
 
     private static func insertGapIndicators(in lines: [LyricLine]) -> [LyricLine] {
@@ -72,14 +75,16 @@ enum LyricsParser {
             ))
             nextId += 1
         }
+        var runningMaxEnd: Double = 0
         for (idx, line) in lines.enumerated() {
             output.append(line)
+            runningMaxEnd = max(runningMaxEnd, line.end)
             if idx + 1 < lines.count {
                 let nextLine = lines[idx + 1]
-                let gap = nextLine.start - line.end
+                let gap = nextLine.start - runningMaxEnd
                 if gap >= 5.5 {
                     output.append(LyricLine(
-                        id: nextId, start: line.end, end: nextLine.start, text: "",
+                        id: nextId, start: runningMaxEnd, end: nextLine.start, text: "",
                         words: [], voice: nil, isBackground: false, translation: nil, isGap: true
                     ))
                     nextId += 1
@@ -104,17 +109,21 @@ enum LyricsParser {
     private static func parseLRC(_ text: String) -> [LyricLine] {
         var offsetSeconds: Double = 0
         var rawEntries: [(start: Double, body: String, isBg: Bool)] = []
+        let rows = text.components(separatedBy: .newlines)
 
-        for rawRow in text.components(separatedBy: .newlines) {
+        // Pre-pass for [offset:±ms] so line and word timestamps always share the same offset.
+        for rawRow in rows {
             let trimmed = rawRow.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-
-            // Parse [offset:±ms]
             if let offsetMatch = matches(#"^\[offset:\s*([+-]?\d+)\s*\]$"#, in: trimmed).first,
                let ms = Double(group(offsetMatch, 1, in: trimmed)) {
                 offsetSeconds = ms / 1000.0
-                continue
             }
+        }
+
+        for rawRow in rows {
+            let trimmed = rawRow.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if !matches(#"^\[offset:\s*([+-]?\d+)\s*\]$"#, in: trimmed).isEmpty { continue }
 
             // Skip metadata tags like [ti:...], [ar:...], [al:...]
             if !matches(#"^\[(ti|ar|al|by|length|re|ve|tool|au|la|encoder):.*\]$"#, in: trimmed).isEmpty {
@@ -123,14 +132,17 @@ enum LyricsParser {
 
             var line = trimmed
             var isBg = false
-            if let bgMatch = matches(#"^\[bg:(.*)\]$"#, in: line).first {
+            if let bgMatch = matches(#"\[bg:(.*)\]$"#, in: line).first {
                 isBg = true
-                line = group(bgMatch, 1, in: line).trimmingCharacters(in: .whitespaces)
+                let content = group(bgMatch, 1, in: line).trimmingCharacters(in: .whitespaces)
+                if let range = Range(bgMatch.range, in: line) {
+                    line.replaceSubrange(range, with: content)
+                }
             }
 
             let stamps = matches(#"\[(\d+:\d+(?:[.:]\d+)?)\]"#, in: line)
             guard !stamps.isEmpty else { continue }
-            let body = line.replacingOccurrences(of: #"\[[^\]]+\]"#, with: "", options: .regularExpression)
+            let body = line.replacingOccurrences(of: #"\[\d+:\d+(?:[.:]\d+)?\]"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespaces)
             guard !body.isEmpty else { continue }
 
@@ -156,12 +168,29 @@ enum LyricsParser {
                 }
             }
 
-            let fallbackEnd = idx + 1 < rawEntries.count ? rawEntries[idx + 1].start : entry.start + 4.5
+            // Use next entry with a strictly greater start timestamp so duet lines don't collapse to 0.1s.
+            let nextDistinct = rawEntries[(idx + 1)...].first { $0.start > entry.start + 0.05 }?.start
+            let fallbackEnd = nextDistinct ?? (entry.start + 4.5)
             let wordMatches = matches(#"<(\d+:\d+(?:[.:]\d+)?)>([^<]*)"#, in: body)
             var words: [LyricWord] = []
             var lineEnd = fallbackEnd
 
             if !wordMatches.isEmpty {
+                // Capture any leading text between [mm:ss.xx] and the first <mm:ss.xx> tag.
+                if let firstRange = Range(wordMatches[0].range, in: body), firstRange.lowerBound > body.startIndex {
+                    let leadRaw = String(body[..<firstRange.lowerBound])
+                    let leadTrimmed = leadRaw.trimmingCharacters(in: .whitespaces)
+                    if !leadTrimmed.isEmpty {
+                        let firstWStart = max(entry.start + 0.05, (parseTimestamp(group(wordMatches[0], 1, in: body)) ?? fallbackEnd) + offsetSeconds)
+                        let pieces = leadTrimmed.split(separator: " ").map(String.init)
+                        for (pIdx, piece) in pieces.enumerated() {
+                            let fracStart = entry.start + (firstWStart - entry.start) * (Double(pIdx) / Double(max(1, pieces.count)))
+                            let fracEnd = entry.start + (firstWStart - entry.start) * (Double(pIdx + 1) / Double(max(1, pieces.count)))
+                            let spaceAfter = (pIdx < pieces.count - 1) || leadRaw.hasSuffix(" ")
+                            words.append(LyricWord(id: idx * 1000 + words.count, text: piece, start: fracStart, end: max(fracEnd, fracStart + 0.05), appendSpace: spaceAfter))
+                        }
+                    }
+                }
                 for (wIdx, match) in wordMatches.enumerated() {
                     let wStart = max(0, (parseTimestamp(group(match, 1, in: body)) ?? entry.start) + offsetSeconds)
                     let rawChunk = group(match, 2, in: body)
@@ -171,7 +200,10 @@ enum LyricsParser {
                     } else {
                         nextStart = max(wStart + 0.05, fallbackEnd)
                     }
-                    // Trailing end-marker tag like <01:23.45> with empty text closes the previous word & line
+                    // If whitespace led this chunk, mark appendSpace on previous word.
+                    if rawChunk.hasPrefix(" "), let last = words.popLast() {
+                        words.append(LyricWord(id: last.id, text: last.text, start: last.start, end: last.end, appendSpace: true))
+                    }
                     let trimmedChunk = rawChunk.trimmingCharacters(in: .whitespaces)
                     if trimmedChunk.isEmpty {
                         if wIdx == wordMatches.count - 1 {
@@ -253,13 +285,14 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
 
     func parse(data: Data) -> [LyricLine] {
         let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
         parser.delegate = self
         parser.parse()
         return lines.sorted { $0.start < $1.start }
     }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-        let tag = elementName.lowercased()
+        let tag = (elementName.split(separator: ":").last.map(String.init) ?? elementName).lowercased()
         if tag == "p" {
             inParagraph = true
             pStart = attributeDict["begin"].flatMap(LyricsParser.parseTimestamp) ?? lines.last?.end ?? 0
@@ -281,9 +314,14 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         guard inParagraph else { return }
         if !spanStack.isEmpty {
+            if string.first?.isWhitespace == true || string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let insideBg = spanStack.contains { $0.role?.lowercased() == "x-bg" }
+                if insideBg, let last = pBgWords.popLast(), !last.appendSpace {
+                    pBgWords.append(LyricWord(id: last.id, text: last.text, start: last.start, end: last.end, appendSpace: true))
+                }
+            }
             spanStack[spanStack.count - 1].text += string
         } else {
-            // Preserve whitespace between adjacent word spans
             if string.contains(where: \.isWhitespace) {
                 if let last = pWords.popLast() {
                     pWords.append(LyricWord(id: last.id, text: last.text, start: last.start, end: last.end, appendSpace: true))
@@ -294,18 +332,24 @@ private final class TTMLParser: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-        let tag = elementName.lowercased()
+        let tag = (elementName.split(separator: ":").last.map(String.init) ?? elementName).lowercased()
         if tag == "span", inParagraph, let frame = spanStack.popLast() {
             let role = frame.role?.lowercased()
-            let insideBg = role == "x-bg" || spanStack.contains { $0.role?.lowercased() == "x-bg" }
-            if role == "x-translation" {
-                pTranslation += frame.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ancestorRoles = spanStack.compactMap { $0.role?.lowercased() }
+            let insideTranslation = role == "x-translation" || ancestorRoles.contains("x-translation")
+            let insideRoman = role == "x-roman" || ancestorRoles.contains("x-roman")
+            if insideTranslation {
+                let t = frame.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty {
+                    pTranslation += (pTranslation.isEmpty ? "" : " ") + t
+                }
                 return
             }
+            if insideRoman { return }
+            let insideBg = role == "x-bg" || ancestorRoles.contains("x-bg")
             let raw = frame.text
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
-                // Whitespace-only span adds a space to previous word
                 if raw.contains(" ") {
                     if insideBg, let last = pBgWords.popLast() {
                         pBgWords.append(LyricWord(id: last.id, text: last.text, start: last.start, end: last.end, appendSpace: true))

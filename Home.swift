@@ -342,10 +342,18 @@ struct HomeView: View {
                                     Label(store.isStarred(rec.fullPath) ? "Unstar" : "Star",
                                           systemImage: store.isStarred(rec.fullPath) ? "star.slash" : "star")
                                 }
-                                Button(role: .destructive) {
-                                    store.removeRecent(rec.fullPath)
-                                } label: {
-                                    Label("Remove from Recents", systemImage: "xmark.circle")
+                                if filter == .starred {
+                                    Button(role: .destructive) {
+                                        store.removeStar(rec.fullPath)
+                                    } label: {
+                                        Label("Remove from Starred", systemImage: "star.slash")
+                                    }
+                                } else {
+                                    Button(role: .destructive) {
+                                        store.removeRecent(rec.fullPath)
+                                    } label: {
+                                        Label("Remove from Recents", systemImage: "xmark.circle")
+                                    }
                                 }
                             }
                         }

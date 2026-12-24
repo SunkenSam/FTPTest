@@ -504,8 +504,8 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
 
     static let shared = MediaController()
     var currentItem: MediaQueueItem? { queue.indices.contains(queueIndex) ? queue[queueIndex] : nil }
-    var canPrevious: Bool { queueIndex > 0 || repeatMode == .all }
-    var canNext: Bool { queueIndex < queue.count - 1 || repeatMode == .all || shuffle }
+    var canPrevious: Bool { queueIndex > 0 || repeatMode == .all || current > 5 }
+    var canNext: Bool { queueIndex < queue.count - 1 || repeatMode == .all || (shuffle && queue.count > 1) }
 
     var audioFormatLabel: String {
         guard let item = currentItem else { return "" }
@@ -535,6 +535,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     private var isVideo = false
     private var didEnd = false
     private var lastViewportSize: CGSize = .zero
+    private var attemptedArtworkURL: String? = nil
 
     // Monotonic high-precision clock anchor for 60fps word-by-word lyrics interpolation
     private var clockAnchorTime: Double = 0
@@ -572,7 +573,15 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     }
 
     func attachDrawable(_ view: UIView) {
-        vlc.drawable = view
+        if (vlc.drawable as? UIView) !== view {
+            vlc.drawable = view
+        }
+    }
+
+    func detachDrawable(_ view: UIView) {
+        if (vlc.drawable as? UIView) === view {
+            vlc.drawable = nil
+        }
     }
 
     func setQueue(_ items: [MediaQueueItem], startAt index: Int) {
@@ -619,13 +628,32 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
 
     func close() {
         stop(savePosition: true)
+        artworkTask?.cancel()
+        artworkTask = nil
+        attemptedArtworkURL = nil
+        vlc.media = nil
+        vlc.drawable = nil
         hasMedia = false
         isExpanded = false
         currentURL = nil
         queue = []
         queueIndex = 0
         chapters = []
+        audioTracks = []
+        subtitleTracks = []
+        currentAudioTrack = -1
+        currentSubtitleTrack = -1
+        subtitleDelay = 0
+        title = ""
+        artist = ""
+        artwork = nil
+        error = ""
+        current = 0
+        duration = 0
+        didEnd = false
+        resumeKey = ""
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     func setAudioTrack(_ index: Int) {
@@ -710,16 +738,17 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         storage: inout UnsafeMutablePointer<CChar>?,
         assign: (UnsafeMutablePointer<CChar>?) -> Void
     ) {
-        if let old = storage {
-            free(old)
-            storage = nil
-        }
+        let old = storage
         if let value, !value.isEmpty {
             let ptr = strdup(value)
             storage = ptr
             assign(ptr)
         } else {
+            storage = nil
             assign(nil)
+        }
+        if let old {
+            free(old)
         }
     }
 
@@ -761,6 +790,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     func configure(url: URL, title: String, isVideo: Bool, resumeKey: String) {
         stop(savePosition: true)
         artworkTask?.cancel()
+        self.attemptedArtworkURL = nil
         self.title = title
         self.artist = ""
         self.artwork = nil
@@ -768,6 +798,11 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         self.current = 0
         self.duration = 0
         self.chapters = []
+        self.audioTracks = []
+        self.subtitleTracks = []
+        self.currentAudioTrack = -1
+        self.currentSubtitleTrack = -1
+        self.subtitleDelay = 0
         self.isBuffering = true
         self.isVideo = isVideo
         self.resumeKey = resumeKey
@@ -790,7 +825,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         media.addOptions([
             "network-caching": 3000,
             "http-reconnect": true,
-            "freetype-rel-fontsize": max(10, 10000 / max(50, subtitleScale))
+            "freetype-rel-fontsize": max(8, 1600 / max(50, subtitleScale))
         ])
         vlc.media = media
         vlc.rate = rate
@@ -870,6 +905,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
 
     func seek(to seconds: Double) {
         let target = min(max(0, seconds), max(0, duration))
+        didEnd = false
         current = target
         anchorClock(to: target)
         pendingResume = 0
@@ -920,8 +956,13 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
                         UserDefaults.standard.removeObject(forKey: self.resumeKey)
                     }
                     if self.repeatMode == .one {
-                        self.seek(to: 0)
-                        self.play()
+                        self.didEnd = false
+                        if let item = self.currentItem {
+                            self.configure(url: item.url, title: item.title, isVideo: item.isVideo, resumeKey: item.resumeKey)
+                        } else {
+                            self.seek(to: 0)
+                            self.play()
+                        }
                     } else if self.canNext {
                         self.next()
                     } else {
@@ -947,15 +988,22 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
 
     private func startTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             self?.refresh()
         }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     private func refresh() {
+        var nowPlayingDirty = false
         let length = vlc.media?.length.intValue ?? 0
         if length > 0 {
-            duration = Double(length) / 1000
+            let newDuration = Double(length) / 1000
+            if abs(newDuration - duration) > 0.1 {
+                duration = newDuration
+                nowPlayingDirty = true
+            }
         }
         let time = vlc.time.intValue
         if time >= 0 {
@@ -965,39 +1013,66 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
                 anchorClock(to: newCurrent)
             }
         }
-        isPlaying = vlc.isPlaying
-        if vlc.isPlaying || vlc.state == .playing {
+        let state = vlc.state
+        let nowPlaying = vlc.isPlaying
+        if nowPlaying != isPlaying && !(state == .opening || state == .buffering) {
+            isPlaying = nowPlaying
+            nowPlayingDirty = true
+        }
+        if (nowPlaying || state == .playing) && isBuffering {
             isBuffering = false
         }
-        if pendingResume > 5, duration > 0 {
+        if (nowPlaying || state == .playing) && abs(vlc.rate - rate) > 0.01 {
+            vlc.rate = rate
+        }
+        if pendingResume > 5, duration > 0, (state == .playing || state == .paused) {
             let target = pendingResume
             pendingResume = 0
             if target < duration - 10 {
                 seek(to: target)
             }
         }
-        loadMetadataIfNeeded()
+        if loadMetadataIfNeeded() {
+            nowPlayingDirty = true
+        }
         refreshTracks()
         savePosition()
+        if nowPlayingDirty {
+            updateNowPlaying()
+        }
     }
 
-    private func loadMetadataIfNeeded() {
-        guard let metadata = vlc.media?.metaDictionary else { return }
-        if let value = metadata[VLCMetaInformationTitle] as? String, !value.isEmpty {
+    @discardableResult
+    private func loadMetadataIfNeeded() -> Bool {
+        guard let metadata = vlc.media?.metaDictionary else { return false }
+        var changed = false
+        if let value = metadata[VLCMetaInformationTitle] as? String, !value.isEmpty, value != title {
             title = value
+            changed = true
         }
-        if let value = metadata[VLCMetaInformationArtist] as? String, !value.isEmpty {
+        if let value = metadata[VLCMetaInformationArtist] as? String, !value.isEmpty, value != artist {
             artist = value
+            changed = true
         }
         if artwork == nil, let value = metadata[VLCMetaInformationArtworkURL] as? String,
            let url = URL(string: value), url.isFileURL,
-           let data = try? Data(contentsOf: url) {
-            artwork = UIImage(data: data)
+           value != attemptedArtworkURL {
+            attemptedArtworkURL = value
+            let expectedURL = self.currentURL
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.currentURL == expectedURL, self.artwork == nil else { return }
+                    self.artwork = img
+                    self.updateNowPlaying()
+                }
+            }
         }
+        return changed
     }
 
     private func savePosition(force: Bool = false) {
-        guard !resumeKey.isEmpty, current > 0 else { return }
+        guard !didEnd, !resumeKey.isEmpty, current > 0 else { return }
         let second = Int(current)
         guard force || abs(second - lastSavedSecond) >= 5 else { return }
         lastSavedSecond = second
@@ -1079,6 +1154,10 @@ struct VLCVideoView: UIViewRepresentable {
     func updateUIView(_ view: UIView, context: Context) {
         controller.attachDrawable(view)
     }
+
+    static func dismantleUIView(_ view: UIView, coordinator: ()) {
+        MediaController.shared.detachDrawable(view)
+    }
 }
 
 struct AirPlayRoutePickerView: UIViewRepresentable {
@@ -1130,6 +1209,12 @@ enum MediaPlayerHelper {
         guard seconds.isFinite && seconds > 10 else { return "" }
         let finish = Date().addingTimeInterval(seconds)
         return "Ends \(endTimeFormatter.string(from: finish))"
+    }
+
+    static func speedText(_ rate: Float) -> String {
+        let formatted = String(format: "%.2f", rate)
+            .replacingOccurrences(of: #"\.?0+$"#, with: "", options: .regularExpression)
+        return "\(formatted)×"
     }
 }
 

@@ -29,18 +29,40 @@ struct Job: Identifiable {
 }
 
 enum Keychain {
-    static var query: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "routerfiles"] }
+    static var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "routerfiles",
+            kSecAttrAccount as String: "default"
+        ]
+    }
     static func save(_ s: String) {
-        SecItemDelete(query as CFDictionary)
-        var q = query
-        q[kSecValueData as String] = Data(s.utf8)
-        SecItemAdd(q as CFDictionary, nil)
+        let data = Data(s.utf8)
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
+            var q = query
+            q[kSecValueData as String] = data
+            q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            SecItemAdd(q as CFDictionary, nil)
+        }
     }
     static func load() -> String {
         var q = query
         q[kSecReturnData as String] = true
         var out: CFTypeRef?
-        SecItemCopyMatching(q as CFDictionary, &out)
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        if status == errSecItemNotFound {
+            let legacy: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: "routerfiles",
+                kSecReturnData as String: true
+            ]
+            SecItemCopyMatching(legacy as CFDictionary, &out)
+        }
         return (out as? Data).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     }
 }
@@ -68,6 +90,7 @@ final class Model: ObservableObject {
 
     private let browse = DispatchQueue(label: "browse")
     private let queue = DispatchQueue(label: "transfer")
+    private var browseToken = 0
 
     func session(_ work: (FTP) throws -> Void) throws {
         let ftp = FTP()
@@ -89,6 +112,8 @@ final class Model: ObservableObject {
             items = cached
             path = target
         }
+        browseToken += 1
+        let token = browseToken
         busy = true
         error = ""
         browse.async {
@@ -97,18 +122,18 @@ final class Model: ObservableObject {
             var didConnect = false
             do {
                 try self.session { ftp in
-                    didConnect = true
                     do { try action(ftp) } catch { message = error.localizedDescription }
-                    result = try ftp.list(target)
+                    let listed = try ftp.list(target)
+                    didConnect = true
+                    result = listed
                 }
-            } catch { message = error.localizedDescription }
+            } catch {
+                if message.isEmpty { message = error.localizedDescription }
+            }
             DispatchQueue.main.async {
-                if didConnect {
-                    self.connected = true
-                    self.lastConnected = Date()
-                } else {
-                    self.connected = false
-                }
+                guard self.browseToken == token else { return }
+                self.connected = didConnect
+                if didConnect { self.lastConnected = Date() }
                 if let r = result {
                     self.items = r
                     self.visited[target] = r
@@ -130,13 +155,15 @@ final class Model: ObservableObject {
             var hits: [(folder: String, item: Item)] = []
             var queue = ["/"]
             var seen = Set<String>()
+            var didConnect = false
             do {
                 try self.session { ftp in
+                    didConnect = true
                     while !queue.isEmpty && seen.count < 2000 && hits.count < 500 {
                         let folder = queue.removeFirst()
                         if seen.contains(folder) { continue }
                         seen.insert(folder)
-                        let children = try ftp.list(folder)
+                        guard let children = try? ftp.list(folder) else { continue }
                         DispatchQueue.main.async { self.visited[folder] = children }
                         for child in children {
                             if child.name.localizedCaseInsensitiveContains(needle) {
@@ -157,32 +184,35 @@ final class Model: ObservableObject {
             DispatchQueue.main.async {
                 self.searchHits = hits
                 self.searchingEverywhere = false
-                self.connected = true
-                self.lastConnected = Date()
+                self.connected = didConnect
+                if didConnect { self.lastConnected = Date() }
             }
         }
     }
 
     func copyItem(_ item: Item, in folder: String) {
+        guard !item.isDir else { return }
         let remote = join(folder, item.name)
         let base = (item.name as NSString).deletingPathExtension
         let pathExtension = (item.name as NSString).pathExtension
-        var copyName = base + " copy" + (pathExtension.isEmpty ? "" : "." + pathExtension)
-        var number = 2
-        while items.contains(where: { $0.name == copyName }) {
-            copyName = base + " copy \(number)" + (pathExtension.isEmpty ? "" : "." + pathExtension)
-            number += 1
-        }
-        let destination = join(folder, copyName)
         browse.async {
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: temp) }
             do {
-                let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 try self.session { ftp in
+                    let existing = Set((try? ftp.list(folder))?.map(\.name) ?? [])
+                    var copyName = base + " copy" + (pathExtension.isEmpty ? "" : "." + pathExtension)
+                    var number = 2
+                    while existing.contains(copyName) {
+                        copyName = base + " copy \(number)" + (pathExtension.isEmpty ? "" : "." + pathExtension)
+                        number += 1
+                    }
                     try ftp.download(remote, to: temp) { _ in }
-                    try ftp.upload(temp, to: destination, resume: false) { _ in }
+                    try ftp.upload(temp, to: join(folder, copyName), resume: false) { _ in }
                 }
-                try? FileManager.default.removeItem(at: temp)
-                DispatchQueue.main.async { self.run() }
+                DispatchQueue.main.async {
+                    if self.path == folder { self.run(to: folder) }
+                }
             } catch {
                 let message = error.localizedDescription
                 DispatchQueue.main.async { self.error = message }
@@ -207,25 +237,29 @@ final class Model: ObservableObject {
     }
 
     func start(_ id: UUID) {
-        guard let i = jobs.firstIndex(where: { $0.id == id }) else { return }
-        jobs[i].flag = Flag()
+        guard let i = jobs.firstIndex(where: { $0.id == id }), !jobs[i].isActive else { return }
+        let flag = Flag()
+        jobs[i].flag = flag
         jobs[i].state = "Waiting"
         jobs[i].speed = 0
         let job = jobs[i]
+        let uploadFolder = (job.remote as NSString).deletingLastPathComponent
         queue.async {
-            if job.flag.on { return }
-            self.update(id) { $0.state = "Running" }
+            if flag.on { return }
+            self.update(id) { if $0.flag === flag { $0.state = "Running" } }
+            let part = FileManager.default.temporaryDirectory.appendingPathComponent("\(id).part")
+            let initialPartSize = (try? part.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
             var lastTime = Date()
-            var lastBytes: Int64 = job.done
+            var lastBytes: Int64 = job.upload ? job.done : initialPartSize
             let progress: (Int64) throws -> Void = { n in
-                if job.flag.on { throw FTPError(text: "Cancelled") }
+                if flag.on { throw FTPError(text: "Cancelled") }
                 let now = Date()
                 let dt = now.timeIntervalSince(lastTime)
                 if dt > 0.25 {
                     let rate = Double(max(0, n - lastBytes)) / dt
                     lastTime = now
                     lastBytes = n
-                    self.update(id) { $0.done = n; $0.speed = rate }
+                    self.update(id) { if $0.flag === flag { $0.done = n; $0.speed = rate } }
                 }
             }
             do {
@@ -234,7 +268,6 @@ final class Model: ObservableObject {
                     if job.upload {
                         try ftp.upload(job.local, to: job.remote, resume: job.done > 0, progress: progress)
                     } else {
-                        let part = FileManager.default.temporaryDirectory.appendingPathComponent("\(id).part")
                         try ftp.download(job.remote, to: part, progress: progress)
                         let destDir = job.targetDir ?? downloads
                         try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
@@ -247,11 +280,27 @@ final class Model: ObservableObject {
                         try FileManager.default.moveItem(at: part, to: saved)
                     }
                 }
-                self.update(id) { $0.state = "Done"; $0.done = $0.total; $0.speed = 0; $0.local = saved }
-                if job.upload { DispatchQueue.main.async { self.run() } }
+                self.update(id) {
+                    guard $0.flag === flag else { return }
+                    $0.state = "Done"
+                    $0.done = max($0.done, $0.total)
+                    $0.speed = 0
+                    $0.local = saved
+                }
+                if job.upload {
+                    DispatchQueue.main.async {
+                        if self.path == (uploadFolder.isEmpty ? "/" : uploadFolder) {
+                            self.run(to: self.path)
+                        }
+                    }
+                }
             } catch {
                 let m = error.localizedDescription
-                self.update(id) { $0.state = m; $0.speed = 0 }
+                self.update(id) {
+                    guard $0.flag === flag else { return }
+                    $0.state = m
+                    $0.speed = 0
+                }
             }
         }
     }
@@ -308,5 +357,10 @@ final class Model: ObservableObject {
         jobs[i].flag.on = true
         jobs[i].state = "Cancelled"
         jobs[i].speed = 0
+        if !jobs[i].upload {
+            let part = FileManager.default.temporaryDirectory.appendingPathComponent("\(id).part")
+            try? FileManager.default.removeItem(at: part)
+        }
+        UIApplication.shared.isIdleTimerDisabled = jobs.contains { $0.isActive }
     }
 }

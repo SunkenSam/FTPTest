@@ -337,7 +337,7 @@ struct VideoPlayerView: View {
                                     .font(.caption2.weight(.semibold))
                                     .foregroundColor(accent)
                                 if abs(controller.rate - 1.0) > 0.01 {
-                                    Text(String(format: "%.2g×", controller.rate))
+                                    Text(MediaPlayerHelper.speedText(controller.rate))
                                         .font(.caption2.weight(.bold))
                                         .foregroundColor(.white.opacity(0.82))
                                 }
@@ -461,7 +461,7 @@ struct VideoPlayerView: View {
                         HStack(spacing: 10) {
                             toolChip(
                                 icon: "speedometer",
-                                label: String(format: "%.2g×", controller.rate),
+                                label: MediaPlayerHelper.speedText(controller.rate),
                                 highlighted: abs(controller.rate - 1.0) > 0.01
                             ) {
                                 openDeck(.speed)
@@ -828,7 +828,7 @@ private struct VyseDeckOverlay: View {
                     controller.setRate(speed)
                     onClose()
                 } label: {
-                    Text(String(format: "%.2g×", speed))
+                    Text(MediaPlayerHelper.speedText(speed))
                         .font(.subheadline.weight(.bold))
                         .foregroundColor(selected ? .black : .white)
                         .frame(maxWidth: .infinity)

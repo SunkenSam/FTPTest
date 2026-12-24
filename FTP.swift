@@ -87,7 +87,7 @@ final class FTPSocket {
         self.allowSelfSigned = allowSelfSigned
     }
 
-    func startTLS() throws {
+    func startTLS(peerID: Data? = nil) throws {
         guard ssl == nil else { return }
         guard let context = SSLCreateContext(nil, .clientSide, .streamType) else {
             throw FTPError(text: "Could not create TLS context")
@@ -95,6 +95,13 @@ final class FTPSocket {
         ssl = context
         SSLSetIOFuncs(context, ftpSSLRead, ftpSSLWrite)
         SSLSetConnection(context, UnsafeMutableRawPointer(bitPattern: Int(fd)))
+        if let peerID, !peerID.isEmpty {
+            peerID.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    _ = SSLSetPeerID(context, base, raw.count)
+                }
+            }
+        }
         host.withCString { _ = SSLSetPeerDomainName(context, $0, strlen($0)) }
         if allowSelfSigned {
             SSLSetSessionOption(context, .breakOnServerAuth, true)
@@ -168,6 +175,10 @@ final class FTPSocket {
             fd = -1
         }
     }
+
+    deinit {
+        close()
+    }
 }
 
 /// FTP client supporting PORT, PASV and EPSV, with optional FTPES/FTPS.
@@ -238,10 +249,14 @@ final class FTP {
         }
         _ = fcntl(fd, F_SETFL, flags)
         var local = sockaddr_in()
-        _ = withAddr(&local) { p, len in var l = len; return getsockname(fd, p, &l) }
-        var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        inet_ntop(AF_INET, &local.sin_addr, &text, socklen_t(INET_ADDRSTRLEN))
-        localIP = String(cString: text)
+        if withAddr(&local, { p, len in var l = len; return getsockname(fd, p, &l) }) == 0 {
+            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            inet_ntop(AF_INET, &local.sin_addr, &text, socklen_t(INET_ADDRSTRLEN))
+            let candidate = String(cString: text)
+            if !candidate.isEmpty && candidate != "0.0.0.0" {
+                localIP = candidate
+            }
+        }
         return FTPSocket(fd: fd, host: host, allowSelfSigned: allowSelfSigned)
     }
 
@@ -251,35 +266,50 @@ final class FTP {
         transferMode = FTPTransferMode(rawValue: defaults.string(forKey: "ftpTransferMode") ?? "PORT") ?? .port
         encryption = FTPEncryption(rawValue: defaults.string(forKey: "ftpEncryption") ?? "None") ?? .none
         allowSelfSigned = defaults.object(forKey: "ftpAllowSelfSigned") == nil ? true : defaults.bool(forKey: "ftpAllowSelfSigned")
-        var port = UInt16(clamping: defaults.integer(forKey: "ftpPort"))
+        let rawPort = defaults.integer(forKey: "ftpPort")
+        guard rawPort == 0 || (1...65535).contains(rawPort) else {
+            throw FTPError(text: "Enter an FTP port between 1 and 65535 (or 0 for auto).")
+        }
+        var port = UInt16(rawPort)
         if port == 0 { port = encryption == .ftps ? 990 : 21 }
-        if encryption == .ftps && port == 21 && defaults.integer(forKey: "ftpPort") == 21 {
+        if encryption == .ftps && port == 21 && rawPort == 21 {
             // Keep an explicitly entered 21; implicit TLS servers normally use 990,
             // which is selected automatically when the port field is left at 0/auto.
         }
+        let tlsPeerID = Data("\(host):\(encryption.rawValue)".utf8)
         log("Connecting \(host):\(port) mode=\(transferMode.rawValue) encryption=\(encryption.rawValue)")
         ctrl = try connectSocket(ip: host, port: port)
-        if encryption == .ftps {
-            try ctrl?.startTLS()
+        do {
+            if encryption == .ftps {
+                try ctrl?.startTLS(peerID: tlsPeerID)
+            }
+            try expect(reply(), [220])
+            if encryption == .ftpes {
+                try simple("AUTH TLS", [234])
+                try ctrl?.startTLS(peerID: tlsPeerID)
+            }
+            if encryption != .none {
+                try simple("PBSZ 0", [200])
+                try simple("PROT P", [200])
+            }
+            var r = try command("USER \(user)")
+            if r.code == 331 { r = try command("PASS \(password)", shown: "PASS ****") }
+            try expect(r, [230])
+            try simple("TYPE I", [200])
+        } catch {
+            quit()
+            throw error
         }
-        try expect(reply(), [220])
-        if encryption == .ftpes {
-            try simple("AUTH TLS", [234])
-            try ctrl?.startTLS()
-        }
-        if encryption != .none {
-            try simple("PBSZ 0", [200])
-            try simple("PROT P", [200])
-        }
-        var r = try command("USER \(user)")
-        if r.code == 331 { r = try command("PASS \(password)", shown: "PASS ****") }
-        try expect(r, [230])
-        try simple("TYPE I", [200])
     }
 
     func quit() {
         ctrl?.close()
         ctrl = nil
+        buffer = Data()
+    }
+
+    deinit {
+        quit()
     }
 
     private func decode(_ d: Data) -> String {
@@ -293,6 +323,9 @@ final class FTP {
                 buffer = Data(buffer[buffer.index(after: i)...])
                 return out.trimmingCharacters(in: .newlines)
             }
+            if buffer.count > 65536 {
+                throw FTPError(text: "Router reply exceeded maximum line length")
+            }
             guard let ctrl else { throw FTPError(text: "Not connected") }
             let chunk = try ctrl.read(max: 1024)
             if chunk.isEmpty { throw FTPError(text: "Router stopped replying") }
@@ -303,16 +336,21 @@ final class FTP {
     private func reply() throws -> (code: Int, text: String) {
         var l = try line()
         log("< " + l)
-        let code = Int(l.prefix(3)) ?? 0
-        if l.dropFirst(3).first == "-" {
-            repeat { l = try line() } while !l.hasPrefix("\(code) ")
+        let prefix = l.prefix(3)
+        let isNumericCode = prefix.count == 3 && prefix.allSatisfy { $0.isASCII && $0.isNumber }
+        let code = isNumericCode ? (Int(prefix) ?? 0) : 0
+        if isNumericCode && l.dropFirst(3).first == "-" {
+            repeat {
+                l = try line()
+                log("< " + l)
+            } while !(l == "\(code)" || l.hasPrefix("\(code) "))
         }
         return (code, l)
     }
 
     @discardableResult
     private func command(_ c: String, shown: String? = nil) throws -> (code: Int, text: String) {
-        if c.contains("\r") || c.contains("\n") { throw FTPError(text: "Invalid name") }
+        if c.contains("\r") || c.contains("\n") || c.contains("\0") { throw FTPError(text: "Invalid name") }
         log("> " + (shown ?? c))
         guard let ctrl else { throw FTPError(text: "Not connected") }
         try ctrl.write(Data((c + "\r\n").utf8))
@@ -394,7 +432,7 @@ final class FTP {
         }
         guard let data else { throw FTPError(text: "No data connection") }
         if encryption != .none {
-            try data.startTLS()
+            try data.startTLS(peerID: Data("\(host):\(encryption.rawValue)".utf8))
         }
         try body(data)
         data.close()

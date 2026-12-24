@@ -557,6 +557,7 @@ struct BrowseView: View {
         )
         .contentShape(Rectangle())
         .onTapGesture { tap(item) }
+        .contextMenu { itemMenuItems(item) }
     }
 
     private func fileGridCard(_ item: Item) -> some View {
@@ -739,25 +740,56 @@ struct BrowseView: View {
     }
 
     private func saveName() {
-        let name = text.trimmingCharacters(in: .whitespaces), old = renaming.map { join(model.path, $0.name) }
-        if name.isEmpty || name.contains("/") || model.items.contains(where: { $0.name == name }) {
+        let name = text.trimmingCharacters(in: .whitespaces)
+        if let r = renaming, name == r.name { return }
+        let hasControl = name.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+        if name.isEmpty || name == "." || name == ".." || name.contains("/") || hasControl || model.items.contains(where: { $0.name == name }) {
             model.error = "That name is empty, invalid or already used."
             return
         }
+        let old = renaming.map { join(model.path, $0.name) }
         let new = join(model.path, name)
+        let s = store
         model.run { ftp in
-            if let old = old { try ftp.simple("RNFR \(old)", [350]); try ftp.simple("RNTO \(new)", [250]) }
-            else { try ftp.simple("MKD \(new)", [257]) }
+            if let old = old {
+                try ftp.simple("RNFR \(old)", [350])
+                try ftp.simple("RNTO \(new)", [250])
+                DispatchQueue.main.async {
+                    s.removePin(old)
+                    s.removeStar(old)
+                    s.removeRecent(old)
+                }
+            } else {
+                try ftp.simple("MKD \(new)", [257])
+            }
         }
     }
 
     private func moveHere() {
         let list = model.moving, folder = model.path, used = Set(model.items.map { $0.name })
-        model.moving = []
+        var remaining: [String] = []
+        var valid: [String] = []
+        for old in list {
+            let name = (old as NSString).lastPathComponent
+            let dest = join(folder, name)
+            if folder == old || folder.hasPrefix(old + "/") || old == dest {
+                model.error = "Cannot move \"\(name)\" into itself."
+                remaining.append(old)
+            } else if used.contains(name) {
+                model.error = "\(name) already exists here."
+                remaining.append(old)
+            } else {
+                valid.append(old)
+            }
+        }
+        guard !valid.isEmpty else {
+            model.moving = remaining
+            return
+        }
+        model.moving = remaining
         model.run { ftp in
-            for old in list {
+            for old in valid {
                 let name = (old as NSString).lastPathComponent
-                if used.contains(name) { throw FTPError(text: "\(name) already exists here") }
                 try ftp.simple("RNFR \(old)", [350])
                 try ftp.simple("RNTO \(join(folder, name))", [250])
             }
@@ -1030,7 +1062,10 @@ struct OfflineView: View {
             }
             .alert("Delete this copy from your iPhone?", isPresented: Binding(get: { doomed != nil }, set: { if !$0 { doomed = nil } })) {
                 Button("Delete", role: .destructive) {
-                    if let u = doomed { try? FileManager.default.removeItem(at: u) }
+                    if let u = doomed {
+                        try? FileManager.default.removeItem(at: u)
+                        try? FileManager.default.removeItem(at: u.appendingPathExtension("svg2"))
+                    }
                     load()
                 }
                 Button("Cancel", role: .cancel) {}
@@ -1067,7 +1102,12 @@ struct OfflineView: View {
     }
 
     func load() {
-        files = ((try? FileManager.default.contentsOfDirectory(at: downloads, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey])) ?? [])
+        files = ((try? FileManager.default.contentsOfDirectory(
+            at: downloads,
+            includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? [])
+            .filter { $0.pathExtension.lowercased() != "svg2" }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 }
@@ -1097,7 +1137,9 @@ struct SettingsView: View {
                         VStack(spacing: 12) {
                             fieldRow(label: "Router IP") {
                                 TextField("192.168.1.1", text: $host)
-                                    .keyboardType(.decimalPad)
+                                    .keyboardType(.URL)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
                                     .foregroundColor(Theme.text)
                             }
                             Divider().background(Theme.outline)
@@ -1115,7 +1157,7 @@ struct SettingsView: View {
 
                             Divider().background(Theme.outline)
                             fieldRow(label: "Port") {
-                                TextField("Auto", value: $ftpPort, format: .number)
+                                TextField("Auto", value: $ftpPort, format: .number.grouping(.never))
                                     .keyboardType(.numberPad)
                                     .foregroundColor(Theme.text)
                                 Text(ftpPort == 0 ? (ftpEncryption == "FTPS" ? "990" : "21") : "")

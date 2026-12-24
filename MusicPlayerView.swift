@@ -400,7 +400,7 @@ struct MusicPlayerView: View {
                         controller.setRate(speed)
                     } label: {
                         HStack {
-                            Text(String(format: "%.2g×", speed))
+                            Text(MediaPlayerHelper.speedText(speed))
                             if abs(controller.rate - speed) < 0.01 {
                                 Image(systemName: "checkmark")
                             }
@@ -408,7 +408,7 @@ struct MusicPlayerView: View {
                     }
                 }
             } label: {
-                Text(String(format: "%.2g×", controller.rate))
+                Text(MediaPlayerHelper.speedText(controller.rate))
                     .font(.system(size: 13, weight: .bold, design: .rounded))
                     .foregroundColor(abs(controller.rate - 1.0) > 0.01 ? tonalAccent : .white.opacity(0.88))
                     .frame(height: 42)

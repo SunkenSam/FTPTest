@@ -20,7 +20,7 @@ jobs:
           if [ -z "$FRAMEWORK" ]; then FRAMEWORK=$(find vlc -name 'MobileVLCKit.framework' -type d | grep -v simulator | head -n 1); fi
           test -n "$FRAMEWORK"
           cp -R "$FRAMEWORK" $APP/Frameworks/
-          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -parse-as-library \
+          xcrun -sdk iphoneos swiftc -O -target arm64-apple-ios16.0 -parse-as-library \
             -F $APP/Frameworks -framework MobileVLCKit \
             -framework AudioToolbox -framework AVFoundation -framework CFNetwork \
             -framework CoreGraphics -framework CoreMedia -framework CoreVideo \
@@ -39,7 +39,7 @@ jobs:
                   bitmapDataPlanes: nil,
                   pixelsWide: size, pixelsHigh: size,
                   bitsPerSample: 8, samplesPerPixel: 4,
-                  hasAlpha: true, isPlanar: false,
+                  hasAlpha: false, isPlanar: false,
                   colorSpaceName: .deviceRGB,
                   bytesPerRow: 0, bitsPerPixel: 0
               )!
@@ -93,6 +93,8 @@ jobs:
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleIdentifier</key><string>com.personal.routerfiles</string>
             <key>CFBundleName</key><string>Router Files</string>
             <key>CFBundleExecutable</key><string>RouterFiles</string>
@@ -103,6 +105,11 @@ jobs:
             <key>MinimumOSVersion</key><string>16.0</string>
             <key>LSRequiresIPhoneOS</key><true/>
             <key>UIDeviceFamily</key><array><integer>1</integer></array>
+            <key>UISupportedInterfaceOrientations</key><array>
+              <string>UIInterfaceOrientationPortrait</string>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
             <key>UILaunchScreen</key><dict/>
             <key>CFBundleIcons</key><dict>
               <key>CFBundlePrimaryIcon</key><dict>
@@ -119,9 +126,9 @@ jobs:
           npm pack @twango/sdocx@1.1.0
           tar xzf twango-sdocx-1.1.0.tgz
           cp package/sdocx.js package/sdocx_bg.wasm $APP/
-          codesign -s - $APP/Frameworks/MobileVLCKit.framework
-          codesign -s - $APP
-          zip -qr RouterFiles.ipa Payload
+          codesign -f -s - $APP/Frameworks/MobileVLCKit.framework
+          codesign -f -s - $APP
+          zip -qry RouterFiles.ipa Payload
           zip -qj RouterFiles.zip RouterFiles.ipa
       - uses: actions/upload-artifact@v4
         with:

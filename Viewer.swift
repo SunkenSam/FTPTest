@@ -269,13 +269,13 @@ struct ViewerView: View {
     }
 
     private var remotePath: String { join(folder, item.name) }
-    private var currentLocalURL: URL? { localURLs[item.name] ?? localURL }
+    private var currentLocalURL: URL? { localURLs.isEmpty ? localURL : localURLs[item.name] }
     private var fileKey: String {
         currentLocalURL.map { "local|\($0.path)" } ?? cacheKey(remote: remotePath, size: item.size, stamp: item.stamp)
     }
     private var isPhoto: Bool { photoTypes.contains(ext(item.name)) }
     private var isMedia: Bool { isMediaFile(item.name) }
-    private var siblingIndex: Int? { siblings.firstIndex(of: item) }
+    private var siblingIndex: Int? { siblings.firstIndex(where: { $0.name == item.name }) }
     private var canPreviousMedia: Bool { (siblingIndex ?? 0) > 0 }
     private var canNextMedia: Bool { (siblingIndex ?? Int.max) < siblings.count - 1 }
     private var isStarred: Bool { currentLocalURL == nil && store.isStarred(remotePath) }

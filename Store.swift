@@ -6,6 +6,7 @@ struct SavedRecord: Codable, Identifiable, Hashable {
     let fullPath: String
     let name: String
     let isDir: Bool
+    var isLink: Bool = false
     let size: Int64
     let date: String
     let stamp: String
@@ -16,8 +17,31 @@ struct SavedRecord: Codable, Identifiable, Hashable {
         return parent.isEmpty ? "/" : parent
     }
 
+    init(fullPath: String, name: String, isDir: Bool, isLink: Bool = false, size: Int64, date: String, stamp: String, openedAt: Date) {
+        self.fullPath = fullPath
+        self.name = name
+        self.isDir = isDir
+        self.isLink = isLink
+        self.size = size
+        self.date = date
+        self.stamp = stamp
+        self.openedAt = openedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fullPath = try c.decode(String.self, forKey: .fullPath)
+        name = try c.decode(String.self, forKey: .name)
+        isDir = try c.decode(Bool.self, forKey: .isDir)
+        isLink = (try? c.decode(Bool.self, forKey: .isLink)) ?? false
+        size = try c.decode(Int64.self, forKey: .size)
+        date = try c.decode(String.self, forKey: .date)
+        stamp = try c.decode(String.self, forKey: .stamp)
+        openedAt = try c.decode(Date.self, forKey: .openedAt)
+    }
+
     func toItem() -> Item {
-        Item(name: name, isDir: isDir, isLink: false, size: size, date: date, stamp: stamp)
+        Item(name: name, isDir: isDir, isLink: isLink, size: size, date: date, stamp: stamp)
     }
 }
 

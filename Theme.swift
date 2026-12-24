@@ -101,7 +101,7 @@ final class ThemeStore: ObservableObject {
         let serifDesc = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle).withDesign(.serif)
             ?? UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle)
         nav.largeTitleTextAttributes = [
-            .font: UIFont(descriptor: serifDesc, size: 34),
+            .font: UIFont(descriptor: serifDesc, size: 0),
             .foregroundColor: titleColor
         ]
         nav.titleTextAttributes = [.foregroundColor: titleColor]
