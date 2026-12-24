@@ -92,7 +92,7 @@ final class FTPSocket {
         while true {
             let status = SSLHandshake(context)
             if status == errSecSuccess { return }
-            if status == errSSLServerAuthCompleted && allowSelfSigned { continue }
+            if status == -9841 && allowSelfSigned { continue }
             if status == errSSLWouldBlock { continue }
             throw FTPError(text: "TLS handshake failed (\(status))")
         }
