@@ -1348,8 +1348,9 @@ struct RouterFilesApp: App {
                     .tabItem { Label("Settings", systemImage: "gearshape") }
                     .tag(4)
             }
-            .safeAreaInset(edge: .bottom) {
+            .overlay(alignment: .bottom) {
                 MiniPlayerView()
+                    .padding(.bottom, 92)
             }
             .fullScreenCover(isPresented: $media.isExpanded) {
                 MediaPlayerView(queue: media.queue, startIndex: media.queueIndex, sessionOnly: true)
