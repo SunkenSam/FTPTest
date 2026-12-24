@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 struct BrowseView: View {
     @EnvironmentObject var model: Model
+    @EnvironmentObject var store: Store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("grid") private var grid = true
     @State private var sort = "Name"
@@ -190,6 +191,7 @@ struct BrowseView: View {
                 : [i]
             ViewerView(folder: model.path, siblings: sibs, item: i)
                 .environmentObject(model)
+                .environmentObject(store)
         }
         .alert(renaming == nil ? "New folder" : "Rename", isPresented: $naming) {
             TextField("Name", text: $text)
@@ -1029,6 +1031,7 @@ struct RouterFilesApp: App {
                     .tag(4)
             }
             .environmentObject(model)
+            .environmentObject(store)
             .tint(Theme.sage)
             .preferredColorScheme(theme == 1 ? .light : theme == 2 ? .dark : nil)
         }

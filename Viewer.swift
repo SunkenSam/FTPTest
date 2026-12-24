@@ -18,6 +18,31 @@ func cacheSize() -> Int64 {
     return total
 }
 
+func cacheKey(remote: String, size: Int64, stamp: String) -> String {
+    SHA256.hash(data: Data("\(remote)|\(size)|\(stamp)".utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
+func cachedImageThumbnail(remote: String, size: Int64, stamp: String, name: String) -> UIImage? {
+    guard photoTypes.contains(ext(name)) else { return nil }
+    let key = cacheKey(remote: remote, size: size, stamp: stamp)
+    let file = cacheDir.appendingPathComponent(key).appendingPathComponent("file." + ext(name))
+    guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+    return downsampledThumbnail(at: file, maxPixel: 160)
+}
+
+func downsampledThumbnail(at url: URL, maxPixel: CGFloat = 160) -> UIImage? {
+    guard photoTypes.contains(ext(url.lastPathComponent)),
+          let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+          let img = UIImage(data: data) else { return nil }
+    let scale = min(1, maxPixel / max(img.size.width, img.size.height, 1))
+    let target = CGSize(width: max(1, img.size.width * scale), height: max(1, img.size.height * scale))
+    let fmt = UIGraphicsImageRendererFormat()
+    fmt.scale = 1
+    return UIGraphicsImageRenderer(size: target, format: fmt).image { _ in
+        img.draw(in: CGRect(origin: .zero, size: target))
+    }
+}
+
 struct CacheRow: View {
     @State var size: Int64 = 0
     var body: some View {
@@ -53,134 +78,331 @@ let viewQueue = DispatchQueue(label: "view")
 
 struct ViewerView: View {
     @EnvironmentObject var model: Model
+    @EnvironmentObject var store: Store
     @Environment(\.dismiss) private var dismiss
+
     let folder: String
     let siblings: [Item]
+    let localURL: URL?
+
     @State private var item: Item
     @State private var document: PDFDocument?
+    @State private var photoImage: UIImage?
     @State private var note: URL?
     @State private var status = "Loading…"
     @State private var page = 1
+    @State private var totalPages = 0
     @State private var incomplete = false
     @State private var noteDir: URL?
-    @State private var noteCount = 0
-    @State private var noteIndex = 1
-    @State private var notePage: URL?
+    @State private var noteSizes: [PageSize] = []
+    @State private var jumpTarget: Int?
+    @State private var showJump = false
+    @State private var jumpText = ""
+    @State private var showChrome = true
     @State private var flag = Flag()
 
-    init(folder: String, siblings: [Item], item: Item) {
+    init(folder: String, siblings: [Item], item: Item, localURL: URL? = nil) {
         self.folder = folder
         self.siblings = siblings
+        self.localURL = localURL
         _item = State(initialValue: item)
     }
 
+    private var remotePath: String { join(folder, item.name) }
+    private var fileKey: String {
+        localURL.map { "local|\($0.path)" } ?? cacheKey(remote: remotePath, size: item.size, stamp: item.stamp)
+    }
+    private var isPhoto: Bool { photoTypes.contains(ext(item.name)) }
+    private var isStarred: Bool { localURL == nil && store.isStarred(remotePath) }
+
     var body: some View {
-        NavigationStack {
-            ZStack {
-                paper.ignoresSafeArea()
-                if let note = note {
-                    NoteConverter(note: note, progress: { status = "Preparing note…\n" + $0 }) { count, error in
-                        self.note = nil
-                        if count > 0 {
-                            let dir = note.appendingPathExtension("svg2")
-                            // Written only after a complete run, so a partial result is converted again next time.
-                            if error == nil { try? String(count).write(to: dir.appendingPathComponent("done"), atomically: true, encoding: .utf8) }
-                            openNote(dir, count: count, partial: error != nil)
-                        } else {
-                            status = error ?? "Couldn’t open this note."
+        ZStack {
+            Theme.background.ignoresSafeArea()
+
+            // Hidden converter for .sdocx
+            if let note = note {
+                NoteConverter(note: note, progress: { status = "Preparing note…\n" + $0 }) { count, error in
+                    self.note = nil
+                    if count > 0 {
+                        let dir = note.appendingPathExtension("svg2")
+                        if error == nil {
+                            try? String(count).write(to: dir.appendingPathComponent("done"), atomically: true, encoding: .utf8)
                         }
-                    }
-                    .frame(width: 1, height: 1).opacity(0.01)
-                }
-                if let notePage = notePage {
-                    SVGPage(url: notePage).id(notePage)
-                } else if let document = document {
-                    PDFViewer(document: document, swipe: move)
-                } else {
-                    Text(status).multilineTextAlignment(.center).padding()
-                }
-            }
-            .navigationTitle(item.name)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) { Button("Close") { flag.on = true; dismiss() } }
-                ToolbarItem(placement: .bottomBar) {
-                    if noteCount > 0 {
-                        HStack(spacing: 24) {
-                            Button { showNotePage(noteIndex - 1) } label: { Image(systemName: "chevron.left") }.disabled(noteIndex <= 1)
-                            Text("Page \(noteIndex) of \(noteCount)" + (incomplete ? " (incomplete)" : ""))
-                            Button { showNotePage(noteIndex + 1) } label: { Image(systemName: "chevron.right") }.disabled(noteIndex >= noteCount)
-                        }
-                    } else if let d = document, d.pageCount > 1 {
-                        Text("Page \(page) of \(d.pageCount)")
+                        openNote(dir, count: count, partial: error != nil)
+                    } else {
+                        status = error ?? "Couldn’t open this note."
                     }
                 }
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
             }
-            .onReceive(NotificationCenter.default.publisher(for: .PDFViewPageChanged)) { n in
-                if let v = n.object as? PDFView, let p = v.currentPage, let d = v.document { page = d.index(for: p) + 1 }
+
+            // Content
+            if let dir = noteDir, totalPages > 0 {
+                NoteScrollView(
+                    dir: dir,
+                    count: totalPages,
+                    sizes: noteSizes,
+                    initialPage: store.lastPage(for: fileKey),
+                    jumpTarget: $jumpTarget,
+                    onPageChange: { n in
+                        page = n
+                        store.setLastPage(n, for: fileKey)
+                    },
+                    onTap: { toggleChrome() }
+                )
+                .id(dir)
+                .ignoresSafeArea(edges: .bottom)
+            } else if isPhoto, let img = photoImage {
+                PhotoZoomView(
+                    image: img,
+                    canSwipe: siblings.count > 1,
+                    onSwipe: move,
+                    onTap: { toggleChrome() }
+                )
+                .id(item.id)
+                .ignoresSafeArea()
+            } else if let doc = document {
+                PDFViewer(
+                    document: doc,
+                    initialPage: store.lastPage(for: fileKey),
+                    jumpTarget: $jumpTarget,
+                    onPageChange: { n in
+                        page = n
+                        store.setLastPage(n, for: fileKey)
+                    },
+                    onTap: { toggleChrome() }
+                )
+                .ignoresSafeArea(edges: .bottom)
+            } else {
+                VStack(spacing: 16) {
+                    if status.hasPrefix("Loading") || status.hasPrefix("Preparing") {
+                        ProgressView().tint(Theme.sage).controlSize(.large)
+                    } else {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.largeTitle)
+                            .foregroundColor(Theme.rose)
+                    }
+                    Text(status)
+                        .font(.subheadline)
+                        .foregroundColor(Theme.softText)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+            }
+
+            // Floating Chrome Overlay
+            if showChrome {
+                VStack {
+                    topBar
+                    Spacer()
+                    if totalPages > 1 || (isPhoto && siblings.count > 1) {
+                        bottomPill
+                    }
+                }
+                .transition(.opacity)
             }
         }
+        .statusBarHidden(!showChrome)
         .onAppear { load() }
+        .alert("Jump to page", isPresented: $showJump) {
+            TextField("1–\(max(1, totalPages))", text: $jumpText)
+                .keyboardType(.numberPad)
+            Button("Go") {
+                if let n = Int(jumpText.trimmingCharacters(in: .whitespaces)), n >= 1, n <= totalPages {
+                    jumpTarget = n
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
     }
 
-    func move(_ step: Int) {
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                flag.on = true
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(Theme.text)
+                    .frame(width: 40, height: 40)
+                    .background(Theme.raisedCard.opacity(0.92), in: Circle())
+                    .overlay(Circle().strokeBorder(Theme.outline, lineWidth: 1))
+            }
+            .accessibilityLabel("Close viewer")
+
+            Text(item.name)
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(Theme.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .frame(height: 40)
+                .background(Theme.raisedCard.opacity(0.92), in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.outline, lineWidth: 1))
+
+            Menu {
+                if localURL == nil {
+                    Button {
+                        store.toggleStar(item, in: folder)
+                    } label: {
+                        Label(isStarred ? "Unstar" : "Star", systemImage: isStarred ? "star.slash" : "star")
+                    }
+                    Button {
+                        model.enqueue(Job(upload: false, remote: remotePath, local: downloads, total: item.size))
+                    } label: {
+                        Label("Download", systemImage: "arrow.down.circle")
+                    }
+                } else if let url = localURL {
+                    ShareLink(item: url) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
+                }
+                if totalPages > 1 {
+                    Button {
+                        jumpText = "\(page)"
+                        showJump = true
+                    } label: {
+                        Label("Jump to page…", systemImage: "arrow.right.doc.on.clipboard")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(Theme.text)
+                    .frame(width: 40, height: 40)
+                    .background(Theme.raisedCard.opacity(0.92), in: Circle())
+                    .overlay(Circle().strokeBorder(Theme.outline, lineWidth: 1))
+            }
+            .accessibilityLabel("Viewer options")
+        }
+        .padding(.horizontal, Theme.screenPadding)
+        .padding(.top, 8)
+    }
+
+    private var bottomPill: some View {
+        Group {
+            if isPhoto && siblings.count > 1 {
+                let idx = (siblings.firstIndex(of: item) ?? 0) + 1
+                HStack(spacing: 16) {
+                    Button { move(-1) } label: { Image(systemName: "chevron.left") }
+                        .disabled(idx <= 1)
+                    Text("\(idx) of \(siblings.count)")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(Theme.text)
+                    Button { move(1) } label: { Image(systemName: "chevron.right") }
+                        .disabled(idx >= siblings.count)
+                }
+                .foregroundColor(Theme.sage)
+                .padding(.horizontal, 18)
+                .frame(height: 40)
+                .background(Theme.raisedCard.opacity(0.94), in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.outline, lineWidth: 1))
+            } else if totalPages > 1 {
+                Button {
+                    jumpText = "\(page)"
+                    showJump = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Page \(page) of \(totalPages)" + (incomplete ? " · partial" : ""))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(Theme.text)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                            .foregroundColor(Theme.sage)
+                    }
+                    .padding(.horizontal, 18)
+                    .frame(height: 40)
+                    .background(Theme.raisedCard.opacity(0.94), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.outline, lineWidth: 1))
+                }
+                .accessibilityLabel("Page \(page) of \(totalPages). Tap to jump to a page.")
+            }
+        }
+        .padding(.bottom, 16)
+    }
+
+    private func toggleChrome() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            showChrome.toggle()
+        }
+    }
+
+    private func move(_ step: Int) {
         guard let i = siblings.firstIndex(of: item), siblings.indices.contains(i + step) else { return }
         flag.on = true
         item = siblings[i + step]
         load()
     }
 
-    func show(_ url: URL) {
+    private func showFile(_ url: URL) {
         if photoTypes.contains(ext(item.name)) {
-            if let image = UIImage(contentsOfFile: url.path), let p = PDFPage(image: image) {
-                let d = PDFDocument()
-                d.insert(p, at: 0)
-                document = d
+            if let img = UIImage(contentsOfFile: url.path) {
+                photoImage = img
+                totalPages = 1
+                page = 1
+            } else {
+                status = "This image can’t be displayed."
             }
+        } else if let doc = PDFDocument(url: url) {
+            document = doc
+            totalPages = doc.pageCount
+            page = min(max(1, store.lastPage(for: fileKey)), max(1, doc.pageCount))
         } else {
-            document = PDFDocument(url: url)
+            status = "This file can’t be displayed."
         }
-        if document == nil { status = "This file can’t be displayed." }
     }
 
-    func openNote(_ dir: URL, count: Int, partial: Bool) {
+    private func openNote(_ dir: URL, count: Int, partial: Bool) {
+        noteSizes = loadNotePageSizes(dir: dir, count: count)
         noteDir = dir
-        noteCount = count
+        totalPages = count
         incomplete = partial
-        showNotePage(1)
+        page = min(max(1, store.lastPage(for: fileKey)), max(1, count))
     }
 
-    // Only the page on screen is loaded into memory.
-    func showNotePage(_ n: Int) {
-        guard let dir = noteDir, n >= 1, n <= noteCount else { return }
-        noteIndex = n
-        // A small page around the SVG gives fit-to-width and pinch zoom.
-        let html = "<meta name=viewport content='width=device-width,initial-scale=1,maximum-scale=8'><body style='margin:0'><img src='\(n).svg' style='width:100%'>"
-        let url = dir.appendingPathComponent("\(n).html")
-        do {
-            try html.write(to: url, atomically: true, encoding: .utf8)
-            notePage = url
-        } catch {
-            notePage = nil
-            status = "Page \(n) can’t be displayed."
-        }
-    }
-
-    func load() {
+    private func load() {
         noteDir = nil
-        noteCount = 0
-        notePage = nil
+        noteSizes = []
         document = nil
+        photoImage = nil
         note = nil
         page = 1
+        totalPages = 0
         incomplete = false
+        jumpTarget = nil
         status = "Loading…"
         flag = Flag()
+
+        if localURL == nil {
+            store.recordRecent(item, in: folder)
+        }
+
+        // Direct local file path (from Offline tab)
+        if let local = localURL {
+            if ext(local.lastPathComponent) != "sdocx" {
+                showFile(local)
+            } else {
+                let pages = local.appendingPathExtension("svg2")
+                if let text = try? String(contentsOf: pages.appendingPathComponent("done"), encoding: .utf8),
+                   let count = Int(text) {
+                    openNote(pages, count: count, partial: false)
+                } else {
+                    status = "Preparing note…"
+                    note = local
+                }
+            }
+            return
+        }
+
         let current = flag, wanted = item, remote = join(folder, item.name)
-        let key = SHA256.hash(data: Data("\(remote)|\(item.size)|\(item.stamp)".utf8)).map { String(format: "%02x", $0) }.joined()
+        let key = cacheKey(remote: remote, size: item.size, stamp: item.stamp)
         let dir = cacheDir.appendingPathComponent(key)
         let file = dir.appendingPathComponent("file." + ext(item.name))
         let m = model
+
         viewQueue.async {
             do {
                 if !FileManager.default.fileExists(atPath: file.path) {
@@ -192,7 +414,9 @@ struct ViewerView: View {
                             if current.on { throw FTPError(text: "Cancelled") }
                             if Date().timeIntervalSince(last) > 0.3 {
                                 last = Date()
-                                DispatchQueue.main.async { if !current.on { status = "Loading \(bytes(n)) of \(bytes(wanted.size))" } }
+                                DispatchQueue.main.async {
+                                    if !current.on { status = "Loading \(bytes(n)) of \(bytes(wanted.size))" }
+                                }
                             }
                         }
                     }
@@ -201,66 +425,185 @@ struct ViewerView: View {
                 DispatchQueue.main.async {
                     if current.on { return }
                     let pages = file.appendingPathExtension("svg2")
-                    if ext(wanted.name) != "sdocx" { show(file) }
-                    else if let text = try? String(contentsOf: pages.appendingPathComponent("done"), encoding: .utf8), let count = Int(text) {
+                    if ext(wanted.name) != "sdocx" {
+                        showFile(file)
+                    } else if let text = try? String(contentsOf: pages.appendingPathComponent("done"), encoding: .utf8),
+                              let count = Int(text) {
                         openNote(pages, count: count, partial: false)
+                    } else {
+                        status = "Preparing note…"
+                        note = file
                     }
-                    else { status = "Preparing note…"; note = file }
                 }
             } catch {
-                DispatchQueue.main.async { if !current.on { status = error.localizedDescription } }
+                DispatchQueue.main.async {
+                    if !current.on { status = error.localizedDescription }
+                }
             }
         }
     }
 }
 
+// MARK: - Continuous Vertical PDF Viewer
+
 struct PDFViewer: UIViewRepresentable {
     let document: PDFDocument
-    let swipe: (Int) -> Void
+    let initialPage: Int
+    @Binding var jumpTarget: Int?
+    let onPageChange: (Int) -> Void
+    let onTap: () -> Void
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var swipe: (Int) -> Void = { _ in }
-        @objc func swiped(_ g: UISwipeGestureRecognizer) {
-            guard let v = g.view as? PDFView, v.scaleFactor <= v.scaleFactorForSizeToFit * 1.05 else { return }
-            swipe(g.direction == .left ? 1 : -1)
+        var onPageChange: (Int) -> Void = { _ in }
+        var onTap: () -> Void = {}
+        weak var pdfView: PDFView?
+        var observer: NSObjectProtocol?
+
+        @objc func tapped(_ g: UITapGestureRecognizer) {
+            onTap()
         }
+
         func gestureRecognizer(_ a: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith b: UIGestureRecognizer) -> Bool { true }
+
+        deinit {
+            if let o = observer { NotificationCenter.default.removeObserver(o) }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
         view.autoScales = true
         view.backgroundColor = .clear
-        for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
-            let g = UISwipeGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.swiped(_:)))
-            g.direction = direction
-            g.delegate = context.coordinator
-            view.addGestureRecognizer(g)
+        view.document = document
+
+        if initialPage > 1, let p = document.page(at: min(initialPage - 1, document.pageCount - 1)) {
+            DispatchQueue.main.async { view.go(to: p) }
+        }
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
+        tap.numberOfTapsRequired = 1
+        tap.delegate = context.coordinator
+        view.addGestureRecognizer(tap)
+
+        context.coordinator.pdfView = view
+        context.coordinator.onPageChange = onPageChange
+        context.coordinator.onTap = onTap
+        context.coordinator.observer = NotificationCenter.default.addObserver(
+            forName: .PDFViewPageChanged, object: view, queue: .main
+        ) { [weak view] _ in
+            guard let v = view, let p = v.currentPage, let d = v.document else { return }
+            context.coordinator.onPageChange(d.index(for: p) + 1)
         }
         return view
     }
 
     func updateUIView(_ view: PDFView, context: Context) {
-        context.coordinator.swipe = swipe
+        context.coordinator.onPageChange = onPageChange
+        context.coordinator.onTap = onTap
         if view.document !== document { view.document = document }
+        if let target = jumpTarget, let p = document.page(at: max(0, min(target - 1, document.pageCount - 1))) {
+            DispatchQueue.main.async {
+                view.go(to: p)
+                self.jumpTarget = nil
+            }
+        }
     }
 }
 
-struct SVGPage: UIViewRepresentable {
-    let url: URL
+// MARK: - Photo Viewer (Pinch + Double-Tap Zoom + Horizontal Swipe)
 
-    func makeUIView(context: Context) -> WKWebView {
-        let view = WKWebView()
-        view.isOpaque = false
-        view.backgroundColor = .clear
-        view.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
-        return view
+struct PhotoZoomView: UIViewRepresentable {
+    let image: UIImage
+    let canSwipe: Bool
+    let onSwipe: (Int) -> Void
+    let onTap: () -> Void
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        var onSwipe: (Int) -> Void = { _ in }
+        var onTap: () -> Void = {}
+        weak var scrollView: UIScrollView?
+        weak var imageView: UIImageView?
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+        @objc func doubleTapped(_ g: UITapGestureRecognizer) {
+            guard let sv = scrollView else { return }
+            if sv.zoomScale > 1.05 {
+                sv.setZoomScale(1.0, animated: true)
+            } else {
+                let pt = g.location(in: imageView)
+                let size = CGSize(width: sv.bounds.width / 2.5, height: sv.bounds.height / 2.5)
+                let rect = CGRect(x: pt.x - size.width / 2, y: pt.y - size.height / 2, width: size.width, height: size.height)
+                sv.zoom(to: rect, animated: true)
+            }
+        }
+
+        @objc func singleTapped(_ g: UITapGestureRecognizer) {
+            onTap()
+        }
+
+        @objc func swiped(_ g: UISwipeGestureRecognizer) {
+            guard let sv = scrollView, sv.zoomScale <= 1.05 else { return }
+            onSwipe(g.direction == .left ? 1 : -1)
+        }
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let sv = UIScrollView()
+        sv.delegate = context.coordinator
+        sv.minimumZoomScale = 1.0
+        sv.maximumZoomScale = 5.0
+        sv.showsVerticalScrollIndicator = false
+        sv.showsHorizontalScrollIndicator = false
+        sv.backgroundColor = .clear
+
+        let iv = UIImageView(image: image)
+        iv.contentMode = .scaleAspectFit
+        iv.frame = sv.bounds
+        iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        sv.addSubview(iv)
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        sv.addGestureRecognizer(doubleTap)
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.singleTapped(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        sv.addGestureRecognizer(singleTap)
+
+        if canSwipe {
+            for dir in [UISwipeGestureRecognizer.Direction.left, .right] {
+                let s = UISwipeGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.swiped(_:)))
+                s.direction = dir
+                sv.addGestureRecognizer(s)
+            }
+        }
+
+        context.coordinator.scrollView = sv
+        context.coordinator.imageView = iv
+        context.coordinator.onSwipe = onSwipe
+        context.coordinator.onTap = onTap
+        return sv
+    }
+
+    func updateUIView(_ sv: UIScrollView, context: Context) {
+        context.coordinator.onSwipe = onSwipe
+        context.coordinator.onTap = onTap
+        if context.coordinator.imageView?.image !== image {
+            context.coordinator.imageView?.image = image
+            sv.setZoomScale(1.0, animated: false)
+        }
+    }
 }
+
+// MARK: - Note Converter (WASM -> SVG pages + sizes.json)
 
 /// Runs the bundled WebAssembly parser in a hidden web view and saves one SVG per page.
 struct NoteConverter: UIViewRepresentable {
@@ -273,6 +616,7 @@ struct NoteConverter: UIViewRepresentable {
         var note: URL?
         var done: (Int, String?) -> Void = { _, _ in }
         private var saved = 0
+        private var pageSizes: [PageSize] = []
         private var pdfs: [Int: PDFDocument] = [:]
         private var papers: [[Double]] = []
         private var missing = false
@@ -282,6 +626,12 @@ struct NoteConverter: UIViewRepresentable {
         private func finish(_ error: String?) {
             if finished { return }
             finished = true
+            if let note = note, !pageSizes.isEmpty {
+                let dir = note.appendingPathExtension("svg2")
+                if let data = try? JSONEncoder().encode(pageSizes) {
+                    try? data.write(to: dir.appendingPathComponent("sizes.json"), options: .atomic)
+                }
+            }
             done(saved, error)
         }
 
@@ -301,7 +651,6 @@ struct NoteConverter: UIViewRepresentable {
           post('step:Parsing note');
           const session = new lib.DocumentSession(data);
           const total = session.page_count;
-          // Pages imported from a PDF aren't in the SVG, so the app draws them underneath.
           const { document: note, layout } = session.inspection();
           const media = note.metadata.media_manifest?.entries ?? [];
           const dataURL = blob => new Promise((resolve, reject) => {
@@ -379,7 +728,6 @@ struct NoteConverter: UIViewRepresentable {
             finish("The note converter crashed, possibly out of memory.\nLast step: \(step)")
         }
 
-        // Puts the imported PDF pages over the SVG's background rectangle and under the ink.
         private func addPaper(to svg: String) -> String {
             var images = ""
             for p in papers where p.count == 6 && p[4] > 0 && p[5] > 0 {
@@ -426,7 +774,9 @@ struct NoteConverter: UIViewRepresentable {
                 do {
                     let dir = note.appendingPathExtension("svg2")
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    try Data(addPaper(to: String(text.dropFirst(5))).utf8).write(to: dir.appendingPathComponent("\(saved + 1).svg"))
+                    let svgURL = dir.appendingPathComponent("\(saved + 1).svg")
+                    try Data(addPaper(to: String(text.dropFirst(5))).utf8).write(to: svgURL)
+                    pageSizes.append(parseSVGSize(at: svgURL))
                     saved += 1
                 } catch {
                     finish("Couldn’t save a page: \(error.localizedDescription)")
