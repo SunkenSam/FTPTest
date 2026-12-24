@@ -4,7 +4,7 @@ struct FTPError: LocalizedError { let text: String; var errorDescription: String
 
 struct Item: Identifiable, Hashable {
     var id: String { name }
-    let name: String, isDir: Bool, isLink: Bool, size: Int64, date: String
+    let name: String, isDir: Bool, isLink: Bool, size: Int64, date: String, stamp: String
 }
 
 /// Active-mode FTP. One connection per task, used from one thread.
@@ -165,7 +165,7 @@ final class FTP {
             let link = type.contains("link")
             let m = facts["modify"] ?? ""
             let date = m.count >= 8 ? "\(m.prefix(4))-\(m.dropFirst(4).prefix(2))-\(m.dropFirst(6).prefix(2))" : ""
-            return Item(name: name, isDir: type == "dir" || link, isLink: link, size: Int64(facts["size"] ?? "") ?? 0, date: date)
+            return Item(name: name, isDir: type == "dir" || link, isLink: link, size: Int64(facts["size"] ?? "") ?? 0, date: date, stamp: m)
         }
     }
 

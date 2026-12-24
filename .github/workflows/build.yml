@@ -30,6 +30,9 @@ jobs:
             <key>NSLocalNetworkUsageDescription</key><string>Connects to your router over FTP.</string>
           </dict></plist>
           PLIST
+          npm pack @twango/sdocx@1.2.0
+          tar xzf twango-sdocx-1.2.0.tgz
+          cp package/sdocx.js package/sdocx_bg.wasm $APP/
           codesign -s - $APP
           zip -qr RouterFiles.ipa Payload
       - uses: actions/upload-artifact@v4

@@ -37,6 +37,7 @@ struct BrowseView: View {
     @State private var text = ""
     @State private var importing = false
     @State private var clash: [URL] = []
+    @State private var viewing: Item?
 
     var shown: [Item] {
         model.items.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }.sorted { a, b in
@@ -67,6 +68,10 @@ struct BrowseView: View {
             .disabled(model.busy)
         }
         .onAppear { if !model.password.isEmpty && model.items.isEmpty { model.run() } }
+        .fullScreenCover(item: $viewing) { i in
+            ViewerView(folder: model.path, siblings: photoTypes.contains(ext(i.name)) ? shown.filter { !$0.isDir && photoTypes.contains(ext($0.name)) } : [i], item: i)
+                .environmentObject(model)
+        }
         .alert(renaming == nil ? "New folder" : "Rename", isPresented: $naming) {
             TextField("Name", text: $text)
             Button("Save") { saveName() }
@@ -157,6 +162,7 @@ struct BrowseView: View {
         .onTapGesture {
             if selecting { if picked.remove(item) == nil { picked.insert(item) } }
             else if item.isDir { search = ""; model.run(to: join(model.path, item.name)) }
+            else if canView(item.name) { viewing = item }
         }
     }
 
@@ -260,6 +266,7 @@ struct SettingsView: View {
                 Button("Save and connect") { Keychain.save(model.password); model.run(to: "/") }
                 if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
                 Picker("Theme", selection: $theme) { Text("System").tag(0); Text("Light").tag(1); Text("Dark").tag(2) }
+                CacheRow()
                 Button("Copy FTP log") { UIPasteboard.general.string = model.log.joined(separator: "\n") }
             }
             .scrollContentBackground(.hidden).background(paper)

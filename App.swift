@@ -52,7 +52,7 @@ final class Model: ObservableObject {
     private let browse = DispatchQueue(label: "browse")
     private let queue = DispatchQueue(label: "transfer")
 
-    private func session(_ work: (FTP) throws -> Void) throws {
+    func session(_ work: (FTP) throws -> Void) throws {
         let ftp = FTP()
         ftp.log = { l in DispatchQueue.main.async { self.log = Array((self.log + [l]).suffix(300)) } }
         defer { ftp.quit() }
