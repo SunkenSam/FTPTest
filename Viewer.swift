@@ -44,6 +44,7 @@ struct ViewerView: View {
     @State private var note: URL?
     @State private var status = "Loading…"
     @State private var page = 1
+    @State private var incomplete = false
     @State private var flag = Flag()
 
     init(folder: String, siblings: [Item], item: Item) {
@@ -57,14 +58,16 @@ struct ViewerView: View {
             ZStack {
                 paper.ignoresSafeArea()
                 if let note = note {
-                    NoteConverter(note: note, progress: { status = "Preparing note…\n" + $0 }) { result in
+                    NoteConverter(note: note, progress: { status = "Preparing note…\n" + $0 }) { data, error in
                         self.note = nil
-                        switch result {
-                        case .success(let data):
-                            let out = note.appendingPathExtension("pdf")
+                        if let data = data {
+                            // A partial result gets its own name so it is never reused as the cached copy.
+                            let out = note.appendingPathExtension(error == nil ? "pdf" : "partial.pdf")
                             try? data.write(to: out)
+                            incomplete = error != nil
                             show(out)
-                        case .failure(let e): status = e.localizedDescription
+                        } else {
+                            status = error ?? "Couldn’t open this note."
                         }
                     }
                     .frame(width: 1, height: 1).opacity(0.01)
@@ -80,7 +83,7 @@ struct ViewerView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) { Button("Close") { flag.on = true; dismiss() } }
                 ToolbarItem(placement: .bottomBar) {
-                    if let d = document, d.pageCount > 1 { Text("Page \(page) of \(d.pageCount)") }
+                    if let d = document, d.pageCount > 1 || incomplete { Text("Page \(page) of \(d.pageCount)" + (incomplete ? " (incomplete)" : "")) }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .PDFViewPageChanged)) { n in
@@ -114,6 +117,7 @@ struct ViewerView: View {
         document = nil
         note = nil
         page = 1
+        incomplete = false
         status = "Loading…"
         flag = Flag()
         let current = flag, wanted = item, remote = join(folder, item.name)
@@ -190,12 +194,22 @@ struct PDFViewer: UIViewRepresentable {
 struct NoteConverter: UIViewRepresentable {
     let note: URL
     let progress: (String) -> Void
-    let done: (Result<Data, Error>) -> Void
+    let done: (Data?, String?) -> Void
 
     final class Coordinator: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, WKNavigationDelegate {
         var progress: (String) -> Void = { _ in }
         var note: URL?
-        var done: (Result<Data, Error>) -> Void = { _ in }
+        var done: (Data?, String?) -> Void = { _, _ in }
+        private var parts: [PDFDocument] = []
+        private let merged = PDFDocument()
+        private var step = "Starting"
+        private var finished = false
+
+        private func finish(_ error: String?) {
+            if finished { return }
+            finished = true
+            done(merged.pageCount > 0 ? merged.dataRepresentation() : nil, error)
+        }
 
         static let html = """
         <script>
@@ -212,12 +226,19 @@ struct NoteConverter: UIViewRepresentable {
           const data = new Uint8Array(await (await fetch('note')).arrayBuffer());
           post('step:Parsing note');
           const session = new lib.DocumentSession(data);
-          post('step:Drawing pages');
-          const pdf = session.render_pdf(undefined, 'auto');
-          post('step:Saving PDF');
-          const reader = new FileReader();
-          reader.onload = () => post('ok:' + reader.result.split(',')[1]);
-          reader.readAsDataURL(new Blob([pdf]));
+          const total = session.page_count;
+          for (let i = 0; i < total; i++) {
+            post('step:Drawing page ' + (i + 1) + ' of ' + total);
+            const pdf = session.render_pdf(i, 'auto');
+            const url = await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(reader.result);
+              reader.onerror = () => reject(reader.error);
+              reader.readAsDataURL(new Blob([pdf]));
+            });
+            post('page:' + url.split(',')[1]);
+          }
+          post('done:');
         } catch (e) { post('error:' + e); }
         </script>
         """
@@ -242,14 +263,27 @@ struct NoteConverter: UIViewRepresentable {
         func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            done(.failure(FTPError(text: "The note converter crashed, possibly because it ran out of memory.")))
+            finish("The note converter crashed, possibly out of memory.\nLast step: \(step)")
         }
 
         func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
             let text = message.body as? String ?? ""
-            if text.hasPrefix("step:") { progress(String(text.dropFirst(5))) }
-            else if text.hasPrefix("ok:"), let data = Data(base64Encoded: String(text.dropFirst(3))) { done(.success(data)) }
-            else { done(.failure(FTPError(text: "Couldn’t open this note. It may be locked or unsupported.\n\(text.prefix(200))"))) }
+            if text.hasPrefix("step:") {
+                step = String(text.dropFirst(5))
+                progress(step)
+            } else if text.hasPrefix("page:") {
+                guard let data = Data(base64Encoded: String(text.dropFirst(5))), let part = PDFDocument(data: data) else {
+                    return finish("A page couldn’t be read.\nLast step: \(step)")
+                }
+                parts.append(part)
+                for i in 0..<part.pageCount {
+                    if let p = part.page(at: i) { merged.insert(p, at: merged.pageCount) }
+                }
+            } else if text == "done:" {
+                finish(merged.pageCount > 0 ? nil : "This note has no pages to show.")
+            } else {
+                finish("Couldn’t open this note.\n\(text.prefix(200))\nLast step: \(step)")
+            }
         }
     }
 
