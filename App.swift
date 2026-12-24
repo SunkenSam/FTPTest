@@ -9,6 +9,7 @@ struct Job: Identifiable {
     let upload: Bool
     let remote: String
     var local: URL
+    var targetDir: URL? = nil
     let total: Int64
     var done: Int64 = 0
     var speed: Double = 0
@@ -156,10 +157,12 @@ final class Model: ObservableObject {
                     } else {
                         let part = FileManager.default.temporaryDirectory.appendingPathComponent("\(id).part")
                         try ftp.download(job.remote, to: part, progress: progress)
-                        saved = downloads.appendingPathComponent(job.name)
+                        let destDir = job.targetDir ?? downloads
+                        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+                        saved = destDir.appendingPathComponent(job.name)
                         var n = 2
                         while FileManager.default.fileExists(atPath: saved.path) {
-                            saved = downloads.appendingPathComponent("\(n) \(job.name)")
+                            saved = destDir.appendingPathComponent("\(n) \(job.name)")
                             n += 1
                         }
                         try FileManager.default.moveItem(at: part, to: saved)
@@ -170,6 +173,40 @@ final class Model: ObservableObject {
             } catch {
                 let m = error.localizedDescription
                 self.update(id) { $0.state = m; $0.speed = 0 }
+            }
+        }
+    }
+
+    /// Recursively lists a remote folder and enqueues every nested file into matching subfolders under Downloads/.
+    func downloadFolder(_ item: Item, in folder: String) {
+        let remoteRoot = join(folder, item.name)
+        let localRoot = downloads.appendingPathComponent(item.name)
+        browse.async {
+            var found: [(remote: String, localDir: URL, size: Int64)] = []
+            func walk(_ remote: String, _ localDir: URL, _ ftp: FTP) throws {
+                let children = try ftp.list(remote)
+                try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+                for child in children {
+                    let childRemote = join(remote, child.name)
+                    if child.isDir && !child.isLink {
+                        try walk(childRemote, localDir.appendingPathComponent(child.name), ftp)
+                    } else if !child.isDir {
+                        found.append((remote: childRemote, localDir: localDir, size: child.size))
+                    }
+                }
+            }
+            do {
+                try self.session { ftp in
+                    try walk(remoteRoot, localRoot, ftp)
+                }
+                DispatchQueue.main.async {
+                    for f in found {
+                        self.enqueue(Job(upload: false, remote: f.remote, local: f.localDir, targetDir: f.localDir, total: f.size))
+                    }
+                }
+            } catch {
+                let m = error.localizedDescription
+                DispatchQueue.main.async { self.error = m }
             }
         }
     }

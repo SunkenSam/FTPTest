@@ -368,7 +368,7 @@ struct BrowseView: View {
                 .frame(maxWidth: .infinity, minHeight: 44)
 
                 Button {
-                    picked.filter { !$0.isDir }.forEach(download)
+                    picked.forEach(download)
                     finish()
                 } label: {
                     VStack(spacing: 2) {
@@ -376,8 +376,8 @@ struct BrowseView: View {
                         Text("Download").font(.caption2)
                     }
                 }
-                .disabled(picked.allSatisfy(\.isDir))
-                .foregroundColor(picked.allSatisfy(\.isDir) ? Theme.softText.opacity(0.4) : Theme.text)
+                .disabled(picked.isEmpty)
+                .foregroundColor(picked.isEmpty ? Theme.softText.opacity(0.4) : Theme.text)
                 .frame(maxWidth: .infinity, minHeight: 44)
 
                 Button {
@@ -560,6 +560,7 @@ struct BrowseView: View {
                 Label(store.isPinned(full) ? "Unpin" : "Pin to Home",
                       systemImage: store.isPinned(full) ? "pin.slash" : "pin")
             }
+            Button { download(item) } label: { Label("Download folder", systemImage: "arrow.down.circle") }
         } else {
             Button {
                 store.toggleStar(item, in: model.path)
@@ -611,8 +612,11 @@ struct BrowseView: View {
     private func finish() { selecting = false; picked = [] }
 
     private func download(_ i: Item) {
-        if i.isDir { return }
-        model.enqueue(Job(upload: false, remote: join(model.path, i.name), local: downloads, total: i.size))
+        if i.isDir {
+            model.downloadFolder(i, in: model.path)
+        } else {
+            model.enqueue(Job(upload: false, remote: join(model.path, i.name), local: downloads, total: i.size))
+        }
     }
 
     private func upload(_ url: URL) {
