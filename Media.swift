@@ -372,7 +372,11 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     var onNext: (() -> Void)?
     var onPrevious: (() -> Void)?
 
-    private let vlc = VLCMediaPlayer()
+    private lazy var vlc: VLCMediaPlayer = {
+        let player = VLCMediaPlayer()
+        player.delegate = self
+        return player
+    }()
     private var timer: Timer?
     private var resumeKey = ""
     private var pendingResume: Double = 0
