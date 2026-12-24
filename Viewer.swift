@@ -57,7 +57,7 @@ struct ViewerView: View {
             ZStack {
                 paper.ignoresSafeArea()
                 if let note = note {
-                    NoteConverter(note: note) { result in
+                    NoteConverter(note: note, progress: { status = "Preparing note…\n" + $0 }) { result in
                         self.note = nil
                         switch result {
                         case .success(let data):
@@ -189,20 +189,32 @@ struct PDFViewer: UIViewRepresentable {
 /// Runs the bundled WebAssembly parser in a hidden web view and returns PDF data.
 struct NoteConverter: UIViewRepresentable {
     let note: URL
+    let progress: (String) -> Void
     let done: (Result<Data, Error>) -> Void
 
-    final class Coordinator: NSObject, WKURLSchemeHandler, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, WKNavigationDelegate {
+        var progress: (String) -> Void = { _ in }
         var note: URL?
         var done: (Result<Data, Error>) -> Void = { _ in }
 
         static let html = """
-        <script type="module">
+        <script>
         const post = m => webkit.messageHandlers.out.postMessage(m);
+        addEventListener('error', e => post('error:' + (e.message || 'A script failed to load')), true);
+        addEventListener('unhandledrejection', e => post('error:' + e.reason));
+        </script>
+        <script type="module">
         try {
+          post('step:Loading parser');
           const lib = await import('./sdocx.js');
           await lib.default();
+          post('step:Reading note');
           const data = new Uint8Array(await (await fetch('note')).arrayBuffer());
-          const pdf = new lib.DocumentSession(data).render_pdf(undefined, 'auto');
+          post('step:Parsing note');
+          const session = new lib.DocumentSession(data);
+          post('step:Drawing pages');
+          const pdf = session.render_pdf(undefined, 'auto');
+          post('step:Saving PDF');
           const reader = new FileReader();
           reader.onload = () => post('ok:' + reader.result.split(',')[1]);
           reader.readAsDataURL(new Blob([pdf]));
@@ -229,9 +241,14 @@ struct NoteConverter: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            done(.failure(FTPError(text: "The note converter crashed, possibly because it ran out of memory.")))
+        }
+
         func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
             let text = message.body as? String ?? ""
-            if text.hasPrefix("ok:"), let data = Data(base64Encoded: String(text.dropFirst(3))) { done(.success(data)) }
+            if text.hasPrefix("step:") { progress(String(text.dropFirst(5))) }
+            else if text.hasPrefix("ok:"), let data = Data(base64Encoded: String(text.dropFirst(3))) { done(.success(data)) }
             else { done(.failure(FTPError(text: "Couldn’t open this note. It may be locked or unsupported.\n\(text.prefix(200))"))) }
         }
     }
@@ -241,10 +258,12 @@ struct NoteConverter: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         context.coordinator.note = note
         context.coordinator.done = done
+        context.coordinator.progress = progress
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(context.coordinator, forURLScheme: "app")
         config.userContentController.add(context.coordinator, name: "out")
         let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
         view.load(URLRequest(url: URL(string: "app://local/index.html")!))
         return view
     }
