@@ -38,11 +38,14 @@ struct VideoPlayerView: View {
     // Long-press 2x boost
     @State private var isBoosting2x = false
     @State private var preBoostRate: Float = 1.0
+    @State private var boostTask: Task<Void, Never>?
 
     // Brightness / Volume vertical HUD pills
     @State private var hudMode: String? = nil // "brightness" or "volume"
     @State private var hudLevel: Float = 0.5
     @State private var hudHideTask: Task<Void, Never>?
+    @State private var dragStartBrightness: Float? = nil
+    @State private var dragStartVolume: Float? = nil
 
     private var accent: Color { themeStore.current.accent }
     private var displayTitle: String {
