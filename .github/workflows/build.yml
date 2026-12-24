@@ -12,8 +12,22 @@ jobs:
       - name: Compile and package
         run: |
           APP=Payload/RouterFiles.app
-          mkdir -p $APP
+          mkdir -p $APP/Frameworks
+          curl -L --fail -o MobileVLCKit.tar.xz https://download.videolan.org/cocoapods/unstable/MobileVLCKit-3.7.0b1-2cb79f83-2c98075b.tar.xz
+          mkdir -p vlc
+          tar -xf MobileVLCKit.tar.xz -C vlc
+          FRAMEWORK=$(find vlc -path '*ios-arm64/MobileVLCKit.framework' -type d | head -n 1)
+          if [ -z "$FRAMEWORK" ]; then FRAMEWORK=$(find vlc -name 'MobileVLCKit.framework' -type d | grep -v simulator | head -n 1); fi
+          test -n "$FRAMEWORK"
+          cp -R "$FRAMEWORK" $APP/Frameworks/
           xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -parse-as-library \
+            -F $APP/Frameworks -framework MobileVLCKit \
+            -framework AudioToolbox -framework AVFoundation -framework CFNetwork \
+            -framework CoreGraphics -framework CoreMedia -framework CoreVideo \
+            -framework Foundation -framework OpenGLES -framework QuartzCore \
+            -framework Security -framework UIKit -framework VideoToolbox \
+            -Xlinker -lbz2 -Xlinker -lc++ -Xlinker -liconv \
+            -Xlinker -rpath -Xlinker @executable_path/Frameworks \
             -Xlinker -headerpad_max_install_names *.swift -o $APP/RouterFiles
           swift - "$APP" <<'ICON'
           import AppKit
@@ -84,7 +98,7 @@ jobs:
             <key>CFBundleExecutable</key><string>RouterFiles</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>1.0</string>
-            <key>CFBundleVersion</key><string>2</string>
+            <key>CFBundleVersion</key><string>4</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>MinimumOSVersion</key><string>16.0</string>
             <key>LSRequiresIPhoneOS</key><true/>
@@ -98,11 +112,14 @@ jobs:
               </dict>
             </dict>
             <key>NSLocalNetworkUsageDescription</key><string>Connects to your router over FTP.</string>
+            <key>UIBackgroundModes</key><array><string>audio</string></array>
+            <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
           </dict></plist>
           PLIST
           npm pack @twango/sdocx@1.1.0
           tar xzf twango-sdocx-1.1.0.tgz
           cp package/sdocx.js package/sdocx_bg.wasm $APP/
+          codesign -s - $APP/Frameworks/MobileVLCKit.framework
           codesign -s - $APP
           zip -qr RouterFiles.ipa Payload
           zip -qj RouterFiles.zip RouterFiles.ipa
@@ -114,13 +131,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG=v1.0.2
+          TAG=v1.0.4
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" RouterFiles.ipa RouterFiles.zip --clobber
           else
             gh release create "$TAG" \
               --target "$GITHUB_SHA" \
-              --title "Router Files 1.0 (build 2)" \
-              --notes "Design Polish Plan Stages A–D complete: warm green-black dark-first theme, 5-tab layout, Home with pins/stars/recents/local search, lazy-loading scrolling .sdocx viewer, continuous vertical PDFView, pinch/double-tap photo viewer, grouped Transfers, Offline viewer, recursive folder download, and custom app icon." \
+              --title "Router Files 1.0 (build 4)" \
+              --notes "Adds true FTP streaming with MobileVLCKit for MKV, WebM, AVI, VP9, DTS, TrueHD, Opus, Vorbis, WMA and other VLC-supported media, plus an iOS-style draggable scrollbar in the .sdocx viewer. .sdocx rendering and conversion are unchanged." \
               RouterFiles.ipa RouterFiles.zip
           fi
