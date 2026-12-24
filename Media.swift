@@ -1,11 +1,10 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import AVKit
 import MediaPlayer
 import CoreImage.CIFilterBuiltins
 import MobileVLCKit
-import MediaPlayer
-import CoreImage.CIFilterBuiltins
 
 let audioTypes: Set<String> = ["mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac", "ogg", "oga", "opus", "wma", "mka", "ape", "mp2", "amr", "awb", "dts", "ac3", "eac3", "m4b", "aax"]
 let videoTypes: Set<String> = ["mp4", "mov", "m4v", "3gp", "3gpp", "mkv", "webm", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "ogv", "divx", "vob", "rm", "rmvb", "asf", "f4v"]
@@ -43,9 +42,8 @@ private func mediaContentType(_ name: String) -> String {
     }
 }
 
-/// AVPlayer cannot open ftp:// URLs, so remote media is exposed through a
-/// loopback-only HTTP server. Each HTTP byte-range request becomes one
-/// active-mode FTP transfer: PORT + REST <offset> + RETR <file>.
+/// Loopback-only HTTP server exposing remote FTP media with byte-range seeking
+/// (PORT + REST <offset> + RETR <file>) for MobileVLCKit and AVURLAsset.
 final class FTPStreamProxy {
     static let shared = FTPStreamProxy()
 
@@ -266,9 +264,6 @@ final class FTPStreamProxy {
                 self.sendAll(fd, data)
             }
         } catch {
-            // Headers may already be on the wire. Closing the socket is the
-            // clearest failure signal AVPlayer can act on; it will retry the
-            // range if playback still needs those bytes.
             return
         }
     }
@@ -320,6 +315,8 @@ final class FTPStreamProxy {
     }
 }
 
+// MARK: - Media Models
+
 struct MediaSubtitleOption: Identifiable, Hashable {
     var id: String { url.absoluteString }
     let name: String
@@ -341,6 +338,94 @@ enum MediaRepeatMode: String, CaseIterable {
     case all = "All"
     case one = "One"
 }
+
+/// VyseTV-parity PictureShape aspect & crop presets.
+enum PictureShape: String, CaseIterable, Identifiable {
+    case fit = "Fit"
+    case fill = "Fill"
+    case stretch = "Stretch"
+    case ratio16x9 = "16:9"
+    case ratio4x3 = "4:3"
+    case ratio21x9 = "21:9"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .fit: return "Original proportions"
+        case .fill: return "Edge-to-edge crop"
+        case .stretch: return "Fill entire display"
+        case .ratio16x9: return "Widescreen TV"
+        case .ratio4x3: return "Classic academy"
+        case .ratio21x9: return "Ultrawide cinema"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .fit: return "rectangle.inset.filled"
+        case .fill: return "arrow.up.left.and.arrow.down.right"
+        case .stretch: return "rectangle.fill"
+        case .ratio16x9: return "tv"
+        case .ratio4x3: return "squareshape"
+        case .ratio21x9: return "film"
+        }
+    }
+
+    var shouldPersist: Bool {
+        self == .fit || self == .fill || self == .stretch
+    }
+}
+
+struct VideoChapter: Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let start: Double
+    let duration: Double
+}
+
+// MARK: - Persistent System Volume Bridge (iOS 16+ Safe)
+
+final class SystemVolumeBridge {
+    static let shared = SystemVolumeBridge()
+    private var volumeView: MPVolumeView?
+    private weak var slider: UISlider?
+
+    private init() {}
+
+    private func ensureAttached() {
+        if let slider, slider.window != nil { return }
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) ??
+            UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first else {
+            return
+        }
+        let view = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
+        view.alpha = 0.01
+        view.isUserInteractionEnabled = false
+        window.addSubview(view)
+        volumeView = view
+        slider = view.subviews.compactMap { $0 as? UISlider }.first
+    }
+
+    var currentVolume: Float {
+        AVAudioSession.sharedInstance().outputVolume
+    }
+
+    @discardableResult
+    func adjust(by delta: Float) -> Float {
+        ensureAttached()
+        let base = slider?.value ?? currentVolume
+        let next = min(1, max(0, base + delta))
+        slider?.setValue(next, animated: false)
+        slider?.sendActions(for: .touchUpInside)
+        return next
+    }
+}
+
+// MARK: - MediaController
 
 final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published var isPlaying = false
@@ -365,11 +450,28 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     @Published var currentSubtitleTrack = -1
     @Published var subtitleDelay = 0
     @Published var subtitleScale = 100
+    @Published var pictureShape: PictureShape = {
+        let raw = UserDefaults.standard.string(forKey: "vyse_picture_shape") ?? PictureShape.fit.rawValue
+        return PictureShape(rawValue: raw) ?? .fit
+    }()
+    @Published var chapters: [VideoChapter] = []
 
     static let shared = MediaController()
     var currentItem: MediaQueueItem? { queue.indices.contains(queueIndex) ? queue[queueIndex] : nil }
     var canPrevious: Bool { queueIndex > 0 || repeatMode == .all }
     var canNext: Bool { queueIndex < queue.count - 1 || repeatMode == .all || shuffle }
+
+    var audioFormatLabel: String {
+        guard let item = currentItem else { return "" }
+        let fileExt = ext(item.title).uppercased()
+        return fileExt.isEmpty ? "AUDIO" : fileExt
+    }
+
+    var isLosslessAudio: Bool {
+        guard let item = currentItem else { return false }
+        let lossless: Set<String> = ["flac", "alac", "wav", "wave", "aif", "aiff", "ape"]
+        return lossless.contains(ext(item.title))
+    }
 
     var onEnded: (() -> Void)?
     var onNext: (() -> Void)?
@@ -386,10 +488,41 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     private var lastSavedSecond = -1
     private var isVideo = false
     private var didEnd = false
+    private var lastViewportSize: CGSize = .zero
+
+    // Monotonic high-precision clock anchor for 60fps word-by-word lyrics interpolation
+    private var clockAnchorTime: Double = 0
+    private var clockAnchorHostTime: CFTimeInterval = CACurrentMediaTime()
+
+    // Owned C-string buffers for VLC videoAspectRatio / videoCropGeometry (prevents strdup leaks)
+    private var aspectRatioPtr: UnsafeMutablePointer<CChar>?
+    private var cropGeometryPtr: UnsafeMutablePointer<CChar>?
+    private var artworkTask: Task<Void, Never>?
 
     override init() {
         super.init()
         vlc.delegate = self
+    }
+
+    deinit {
+        if let aspectRatioPtr { free(aspectRatioPtr) }
+        if let cropGeometryPtr { free(cropGeometryPtr) }
+    }
+
+    /// Smoothly interpolated playback clock in seconds for 60fps word-synced lyrics.
+    func interpolatedTime() -> Double {
+        guard isPlaying, !isBuffering else { return current }
+        let elapsed = max(0, CACurrentMediaTime() - clockAnchorHostTime)
+        let projected = clockAnchorTime + elapsed * Double(rate)
+        if duration > 0 {
+            return min(duration, max(0, projected))
+        }
+        return max(0, projected)
+    }
+
+    private func anchorClock(to seconds: Double) {
+        clockAnchorTime = max(0, seconds)
+        clockAnchorHostTime = CACurrentMediaTime()
     }
 
     func attachDrawable(_ view: UIView) {
@@ -445,6 +578,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         currentURL = nil
         queue = []
         queueIndex = 0
+        chapters = []
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
@@ -470,21 +604,76 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         vlc.currentVideoSubTitleDelay = milliseconds
     }
 
-    func setAspectFill(_ fill: Bool) {
-        vlc.scaleFactor = fill ? 1.35 : 0
+    func setSubtitleScale(_ scale: Int) {
+        subtitleScale = max(50, min(200, scale))
+        // MobileVLCKit applies freetype-rel-fontsize on media load; reload position seamlessly if needed
+        let savedTime = current
+        if let item = currentItem, item.isVideo {
+            configure(url: item.url, title: item.title, isVideo: true, resumeKey: item.resumeKey)
+            if savedTime > 1 {
+                pendingResume = savedTime
+            }
+        }
     }
 
-    func setAspectMode(_ mode: Int) {
-        switch mode {
-        case 1:
-            vlc.videoAspectRatio = strdup("")
-            vlc.scaleFactor = 1.35
-        case 2:
+    /// Leak-free VyseTV PictureShape application using real viewport aspect ratio.
+    func applyPictureShape(_ shape: PictureShape, viewportSize: CGSize? = nil) {
+        pictureShape = shape
+        if shape.shouldPersist {
+            UserDefaults.standard.set(shape.rawValue, forKey: "vyse_picture_shape")
+        }
+        if let size = viewportSize, size.width > 10, size.height > 10 {
+            lastViewportSize = size
+        }
+
+        let size = lastViewportSize.width > 10 ? lastViewportSize : UIScreen.main.bounds.size
+        let w = max(1, Int(round(size.width)))
+        let h = max(1, Int(round(size.height)))
+        let viewportRatio = "\(w):\(h)"
+
+        switch shape {
+        case .fit:
             vlc.scaleFactor = 0
-            vlc.videoAspectRatio = strdup("39:18")
-        default:
+            setVLCString(nil, storage: &cropGeometryPtr) { self.vlc.videoCropGeometry = $0 }
+            setVLCString(nil, storage: &aspectRatioPtr) { self.vlc.videoAspectRatio = $0 }
+        case .fill:
             vlc.scaleFactor = 0
-            vlc.videoAspectRatio = strdup("")
+            setVLCString(nil, storage: &aspectRatioPtr) { self.vlc.videoAspectRatio = $0 }
+            setVLCString(viewportRatio, storage: &cropGeometryPtr) { self.vlc.videoCropGeometry = $0 }
+        case .stretch:
+            vlc.scaleFactor = 0
+            setVLCString(nil, storage: &cropGeometryPtr) { self.vlc.videoCropGeometry = $0 }
+            setVLCString(viewportRatio, storage: &aspectRatioPtr) { self.vlc.videoAspectRatio = $0 }
+        case .ratio16x9:
+            vlc.scaleFactor = 0
+            setVLCString(nil, storage: &cropGeometryPtr) { self.vlc.videoCropGeometry = $0 }
+            setVLCString("16:9", storage: &aspectRatioPtr) { self.vlc.videoAspectRatio = $0 }
+        case .ratio4x3:
+            vlc.scaleFactor = 0
+            setVLCString(nil, storage: &cropGeometryPtr) { self.vlc.videoCropGeometry = $0 }
+            setVLCString("4:3", storage: &aspectRatioPtr) { self.vlc.videoAspectRatio = $0 }
+        case .ratio21x9:
+            vlc.scaleFactor = 0
+            setVLCString(nil, storage: &cropGeometryPtr) { self.vlc.videoCropGeometry = $0 }
+            setVLCString("21:9", storage: &aspectRatioPtr) { self.vlc.videoAspectRatio = $0 }
+        }
+    }
+
+    private func setVLCString(
+        _ value: String?,
+        storage: inout UnsafeMutablePointer<CChar>?,
+        assign: (UnsafeMutablePointer<CChar>?) -> Void
+    ) {
+        if let old = storage {
+            free(old)
+            storage = nil
+        }
+        if let value, !value.isEmpty {
+            let ptr = strdup(value)
+            storage = ptr
+            assign(ptr)
+        } else {
+            assign(nil)
         }
     }
 
@@ -505,16 +694,34 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         if newAudioIndex != currentAudioTrack { currentAudioTrack = newAudioIndex }
         let newSubtitleIndex = Int(vlc.currentVideoSubTitleIndex)
         if newSubtitleIndex != currentSubtitleTrack { currentSubtitleTrack = newSubtitleIndex }
+
+        if isVideo && chapters.isEmpty && duration > 0 {
+            let titleIdx = vlc.currentTitleIndex
+            if titleIdx >= 0,
+               let rawChapters = vlc.chapterDescriptionsOfTitle(titleIdx) as? [[String: Any]],
+               rawChapters.count > 1 {
+                var parsed: [VideoChapter] = []
+                for (i, ch) in rawChapters.enumerated() {
+                    let name = (ch[VLCChapterDescriptionName] as? String) ?? "Chapter \(i + 1)"
+                    let startMs = (ch[VLCChapterDescriptionTimeOffset] as? NSNumber)?.doubleValue ?? 0
+                    let durMs = (ch[VLCChapterDescriptionDuration] as? NSNumber)?.doubleValue ?? 0
+                    parsed.append(VideoChapter(id: i, name: name, start: startMs / 1000.0, duration: durMs / 1000.0))
+                }
+                chapters = parsed
+            }
+        }
     }
 
     func configure(url: URL, title: String, isVideo: Bool, resumeKey: String) {
         stop(savePosition: true)
+        artworkTask?.cancel()
         self.title = title
         self.artist = ""
         self.artwork = nil
         self.error = ""
         self.current = 0
         self.duration = 0
+        self.chapters = []
         self.isBuffering = true
         self.isVideo = isVideo
         self.resumeKey = resumeKey
@@ -523,6 +730,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         self.currentURL = url
         self.hasMedia = true
         lastSavedSecond = -1
+        anchorClock(to: 0)
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -543,18 +751,65 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         installRemoteCommands()
         startTimer()
         play()
+
+        if isVideo {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self else { return }
+                self.applyPictureShape(self.pictureShape)
+            }
+        } else {
+            loadArtworkFallback(url: url)
+        }
+    }
+
+    private func loadArtworkFallback(url: URL) {
+        artworkTask?.cancel()
+        artworkTask = Task.detached(priority: .utility) { [weak self] in
+            let asset = AVURLAsset(url: url)
+            guard let metadata = try? await asset.load(.commonMetadata) else { return }
+            var foundImage: UIImage?
+            var foundArtist: String?
+            var foundTitle: String?
+
+            for item in metadata {
+                if item.commonKey == .commonKeyArtwork,
+                   let data = try? await item.load(.dataValue),
+                   let img = UIImage(data: data) {
+                    foundImage = img
+                } else if item.commonKey == .commonKeyArtist,
+                          let str = try? await item.load(.stringValue), !str.isEmpty {
+                    foundArtist = str
+                } else if item.commonKey == .commonKeyTitle,
+                          let str = try? await item.load(.stringValue), !str.isEmpty {
+                    foundTitle = str
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.currentURL == url else { return }
+                if self.artwork == nil, let foundImage { self.artwork = foundImage }
+                if self.artist.isEmpty, let foundArtist { self.artist = foundArtist }
+                if let foundTitle, !foundTitle.isEmpty, self.title == self.currentItem?.title {
+                    self.title = foundTitle
+                }
+                self.updateNowPlaying()
+            }
+        }
     }
 
     func play() {
         vlc.play()
         vlc.rate = rate
         isPlaying = true
+        anchorClock(to: current)
         updateNowPlaying()
     }
 
     func pause() {
         vlc.pause()
         isPlaying = false
+        anchorClock(to: current)
         savePosition(force: true)
         updateNowPlaying()
     }
@@ -566,6 +821,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     func seek(to seconds: Double) {
         let target = min(max(0, seconds), max(0, duration))
         current = target
+        anchorClock(to: target)
         pendingResume = 0
         vlc.time = VLCTime(int: Int32(target * 1000))
         savePosition(force: true)
@@ -577,6 +833,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     }
 
     func setRate(_ newRate: Float) {
+        anchorClock(to: interpolatedTime())
         rate = newRate
         vlc.rate = newRate
         updateNowPlaying()
@@ -597,9 +854,11 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
             case .playing:
                 self.isPlaying = true
                 self.isBuffering = false
+                self.anchorClock(to: self.current)
             case .paused:
                 self.isPlaying = false
                 self.isBuffering = false
+                self.anchorClock(to: self.current)
             case .buffering, .opening:
                 self.isBuffering = true
             case .ended:
@@ -650,7 +909,11 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         }
         let time = vlc.time.intValue
         if time >= 0 {
-            current = Double(time) / 1000
+            let newCurrent = Double(time) / 1000
+            if abs(newCurrent - current) > 0.001 {
+                current = newCurrent
+                anchorClock(to: newCurrent)
+            }
         }
         isPlaying = vlc.isPlaying
         if vlc.isPlaying || vlc.state == .playing {
@@ -673,7 +936,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         if let value = metadata[VLCMetaInformationTitle] as? String, !value.isEmpty {
             title = value
         }
-        if let value = metadata[VLCMetaInformationArtist] as? String {
+        if let value = metadata[VLCMetaInformationArtist] as? String, !value.isEmpty {
             artist = value
         }
         if artwork == nil, let value = metadata[VLCMetaInformationArtworkURL] as? String,
@@ -751,7 +1014,9 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
     }
 }
 
-private struct VLCVideoView: UIViewRepresentable {
+// MARK: - Shared UIKit Bridges & Helpers
+
+struct VLCVideoView: UIViewRepresentable {
     let controller: MediaController
 
     func makeUIView(context: Context) -> UIView {
@@ -766,22 +1031,61 @@ private struct VLCVideoView: UIViewRepresentable {
     }
 }
 
+struct AirPlayRoutePickerView: UIViewRepresentable {
+    var tintColor: UIColor = .white
+    var activeTintColor: UIColor = UIColor(Theme.accent)
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.tintColor = tintColor
+        picker.activeTintColor = activeTintColor
+        picker.prioritizesVideoDevices = false
+        return picker
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = tintColor
+        uiView.activeTintColor = activeTintColor
+    }
+}
+
+enum MediaPlayerHelper {
+    static func setOrientation(_ orientation: UIInterfaceOrientationMask) {
+        AppDelegate.orientationLock = orientation
+        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientation))
+            scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
+    }
+
+    static func timeText(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds > 0 else { return "0:00" }
+        let total = Int(seconds)
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "%d:%02d", minutes, secs)
+    }
+
+    static func endsAtText(remaining seconds: Double) -> String {
+        guard seconds.isFinite && seconds > 10 else { return "" }
+        let finish = Date().addingTimeInterval(seconds)
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm"
+        return "Ends \(fmt.string(from: finish))"
+    }
+}
+
+// MARK: - MediaPlayerView Router
+
 struct MediaPlayerView: View {
     let queue: [MediaQueueItem]
     let startIndex: Int
     let sessionOnly: Bool
-    @Environment(\.dismiss) private var dismiss
     @ObservedObject private var controller = MediaController.shared
-    @State private var scrubValue: Double = 0
-    @State private var scrubbing = false
-    @State private var showControls = true
-    @State private var locked = false
-    @State private var aspectMode = 0
-    @State private var fullscreen = false
-    @State private var showLyrics = false
-    @State private var showQueue = false
-    @State private var gestureText = ""
-    @State private var hideTask: Task<Void, Never>?
 
     init(queue: [MediaQueueItem], startIndex: Int, sessionOnly: Bool = false) {
         self.queue = queue
@@ -789,36 +1093,17 @@ struct MediaPlayerView: View {
         self.sessionOnly = sessionOnly
     }
 
-    private var isVideo: Bool { controller.currentItem?.isVideo ?? queue.indices.contains(startIndex) && queue[startIndex].isVideo }
-    private var displayTitle: String {
-        let raw = controller.currentItem?.title ?? controller.title
-        return (raw as NSString).deletingPathExtension
-    }
-    private var accent: Color {
-        guard let artwork = controller.artwork, let color = artwork.averageColor else {
-            return Color(red: 0.72, green: 0.87, blue: 0.72)
-        }
-        return Color(uiColor: color).opacity(0.92)
+    private var isVideo: Bool {
+        controller.currentItem?.isVideo ?? (queue.indices.contains(startIndex) && queue[startIndex].isVideo)
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             if isVideo {
-                videoBody
+                VideoPlayerView()
             } else {
-                audioBody
-            }
-            if controller.isBuffering && !controller.isPlaying && controller.error.isEmpty {
-                ProgressView().tint(.white).controlSize(.large)
-            }
-            if !gestureText.isEmpty {
-                Text(gestureText)
-                    .font(.headline.weight(.semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.55), in: Capsule())
+                MusicPlayerView()
             }
             if !controller.error.isEmpty {
                 VStack(spacing: 12) {
@@ -831,647 +1116,36 @@ struct MediaPlayerView: View {
                         .multilineTextAlignment(.center)
                 }
                 .padding(20)
-                .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .padding(.horizontal, 28)
             }
         }
-        .sheet(isPresented: $showQueue) {
-            queueSheet
-        }
+        .ignoresSafeArea(.all)
         .onAppear {
             if !sessionOnly {
                 controller.setQueue(queue, startAt: startIndex)
             }
             if isVideo {
-                fullscreen = true
-                setOrientation(.landscape)
+                MediaPlayerHelper.setOrientation(.landscape)
             }
-            scheduleHide()
         }
         .onDisappear {
-            hideTask?.cancel()
             if isVideo {
-                setOrientation(.all)
+                MediaPlayerHelper.setOrientation(.all)
             }
         }
-        .onChange(of: controller.current) { value in
-            if !scrubbing { scrubValue = value }
-        }
-        .statusBarHidden(isVideo && !showControls)
-        .persistentSystemOverlays(isVideo && !showControls ? .hidden : .automatic)
-    }
-
-    // MARK: - VyseTV-style video player
-
-    private var videoBody: some View {
-        GeometryReader { geo in
-            ZStack {
-                VLCVideoView(controller: controller)
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .background(Color.black)
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(videoGestures(size: geo.size))
-                if showControls || locked {
-                    VStack(spacing: 0) {
-                        videoTopBar
-                        Spacer()
-                        if !locked {
-                            videoCenterControls
-                            Spacer()
-                            videoBottomBar
-                        } else {
-                            Spacer()
-                        }
-                    }
-                    .background(
-                        LinearGradient(
-                            colors: [.black.opacity(0.72), .clear, .clear, .black.opacity(0.78)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .allowsHitTesting(false)
-                    )
-                    .transition(.opacity)
-                }
-            }
-        }
-        .ignoresSafeArea()
-    }
-
-    private var videoTopBar: some View {
-        HStack(spacing: 14) {
-            Button {
-                controller.isExpanded = false
-                dismiss()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.title3.weight(.semibold))
-                    .frame(width: 42, height: 42)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(displayTitle)
-                    .font(.headline.weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(controller.currentItem?.title ?? "")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.65))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if !locked {
-                trackMenu
-                speedMenu
-            }
-            Button {
-                locked.toggle()
-                showControls = true
-                scheduleHide()
-            } label: {
-                Image(systemName: locked ? "lock.fill" : "lock.open")
-                    .frame(width: 42, height: 42)
-            }
-        }
-        .foregroundColor(.white)
-        .padding(.horizontal, 18)
-        .padding(.top, 8)
-    }
-
-    private var videoCenterControls: some View {
-        HStack(spacing: 54) {
-            Button { controller.skip(-10); flashGesture("-10s"); scheduleHide() } label: {
-                Image(systemName: "gobackward.10")
-                    .font(.system(size: 38, weight: .medium))
-            }
-            Button { controller.toggle(); scheduleHide() } label: {
-                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 34, weight: .bold))
-                    .foregroundColor(.black)
-                    .frame(width: 76, height: 76)
-                    .background(Color.white.opacity(0.94), in: Circle())
-            }
-            Button { controller.skip(10); flashGesture("+10s"); scheduleHide() } label: {
-                Image(systemName: "goforward.10")
-                    .font(.system(size: 38, weight: .medium))
-            }
-        }
-        .foregroundColor(.white)
-        .shadow(color: .black.opacity(0.45), radius: 10)
-    }
-
-    private var videoBottomBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                Text(timeText(scrubbing ? scrubValue : controller.current))
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                Slider(
-                    value: $scrubValue,
-                    in: 0...max(1, controller.duration),
-                    onEditingChanged: { editing in
-                        scrubbing = editing
-                        if !editing { controller.seek(to: scrubValue) }
-                        scheduleHide()
-                    }
-                )
-                .tint(.white)
-                Text("-\(timeText(max(0, controller.duration - (scrubbing ? scrubValue : controller.current))))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundColor(.white.opacity(0.75))
-            }
-            HStack(spacing: 8) {
-                videoTool("backward.end.fill", enabled: controller.canPrevious) { controller.previous() }
-                videoTool("forward.end.fill", enabled: controller.canNext) { controller.next() }
-                Spacer()
-                videoTool(aspectMode == 0 ? "rectangle.arrowtriangle.2.outward" : "rectangle.arrowtriangle.2.inward") {
-                    aspectMode = (aspectMode + 1) % 3
-                    controller.setAspectMode(aspectMode)
-                    flashGesture(["Fit", "Fill", "Stretch"][aspectMode])
-                    scheduleHide()
-                }
-                videoTool(fullscreen ? "iphone" : "rectangle.landscape.rotate") {
-                    fullscreen.toggle()
-                    setOrientation(fullscreen ? .landscape : .portrait)
-                    scheduleHide()
-                }
-                Button(role: .destructive) {
-                    controller.close()
-                    dismiss()
-                } label: {
-                    Image(systemName: "stop.circle")
-                        .font(.title3)
-                        .frame(width: 44, height: 40)
-                }
-            }
-        }
-        .foregroundColor(.white)
-        .padding(.horizontal, 22)
-        .padding(.bottom, 12)
-    }
-
-    private func videoTool(_ icon: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.title3)
-                .frame(width: 44, height: 40)
-        }
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.35)
-    }
-
-    private func videoGestures(size: CGSize) -> some Gesture {
-        let doubleTap = SpatialTapGesture(count: 2)
-            .onEnded { value in
-                guard !locked else { return }
-                if value.location.x < size.width / 2 {
-                    controller.skip(-10)
-                    flashGesture("-10s")
-                } else {
-                    controller.skip(10)
-                    flashGesture("+10s")
-                }
-                scheduleHide()
-            }
-        let singleTap = SpatialTapGesture(count: 1)
-            .onEnded { _ in
-                withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
-                scheduleHide()
-            }
-        let drag = DragGesture(minimumDistance: 24)
-            .onChanged { value in
-                guard !locked, abs(value.translation.height) > abs(value.translation.width) else { return }
-                let delta = Float(-value.translation.height / max(1, size.height)) * 0.02
-                if value.startLocation.x < size.width / 2 {
-                    UIScreen.main.brightness = min(1, max(0, UIScreen.main.brightness + CGFloat(delta)))
-                    flashGesture("Brightness \(Int(UIScreen.main.brightness * 100))%")
-                } else {
-                    setSystemVolume(delta)
-                    flashGesture("Volume")
-                }
-            }
-        return doubleTap.exclusively(before: singleTap).simultaneously(with: drag)
-    }
-
-    // MARK: - Mornye Material music player
-
-    private var audioBody: some View {
-        ZStack {
-            materialBackdrop
-            VStack(spacing: 0) {
-                HStack {
-                    Button {
-                        controller.isExpanded = false
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.title3.weight(.semibold))
-                            .frame(width: 44, height: 44)
-                    }
-                    Spacer()
-                    Text("Now playing")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.white.opacity(0.85))
-                    Spacer()
-                    Menu {
-                        Button { showQueue = true } label: { Label("Queue", systemImage: "list.bullet") }
-                        Button(role: .destructive) {
-                            controller.close()
-                            dismiss()
-                        } label: { Label("Stop", systemImage: "stop.circle") }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.title3.weight(.semibold))
-                            .frame(width: 44, height: 44)
-                    }
-                }
-                .foregroundColor(.white)
-                .padding(.horizontal, 14)
-                .padding(.top, 6)
-
-                HStack(spacing: 7) {
-                    Image(systemName: "externaldrive.connected.to.line.below")
-                    Text("Router Files")
-                    Text("•")
-                    Text(controller.currentItem?.lyrics.isEmpty == false ? "Synced lyrics" : "FTP stream")
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundColor(.white.opacity(0.78))
-                .padding(.horizontal, 12)
-                .frame(height: 30)
-                .background(Color.white.opacity(0.10), in: Capsule())
-                .padding(.top, 4)
-
-                if showLyrics {
-                    SyncedLyricsView(option: controller.currentItem?.lyrics.first)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    Spacer(minLength: 12)
-                    artworkView
-                    Spacer(minLength: 18)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(displayTitle)
-                        .font(.title2.weight(.bold))
-                        .foregroundColor(.white)
-                        .lineLimit(2)
-                    Text(controller.artist.isEmpty ? "Unknown artist" : controller.artist)
-                        .font(.headline)
-                        .foregroundColor(.white.opacity(0.68))
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 28)
-
-                materialSeek
-                    .padding(.horizontal, 28)
-                    .padding(.top, 18)
-
-                materialTransport
-                    .padding(.horizontal, 24)
-                    .padding(.top, 8)
-
-                HStack(spacing: 0) {
-                    footerButton(showLyrics ? "photo" : "quote.bubble", active: showLyrics) {
-                        withAnimation(.easeInOut(duration: 0.25)) { showLyrics.toggle() }
-                    }
-                    footerButton("list.bullet") { showQueue = true }
-                    speedMenu
-                        .frame(maxWidth: .infinity)
-                    footerButton("stop.circle") {
-                        controller.close()
-                        dismiss()
-                    }
-                }
-                .foregroundColor(.white.opacity(0.85))
-                .padding(.horizontal, 24)
-                .padding(.top, 14)
-                .padding(.bottom, 18)
-            }
-        }
-        .ignoresSafeArea(edges: .bottom)
-    }
-
-    private var materialBackdrop: some View {
-        ZStack {
-            Color(red: 0.07, green: 0.09, blue: 0.08).ignoresSafeArea()
-            if let artwork = controller.artwork {
-                Image(uiImage: artwork)
-                    .resizable()
-                    .scaledToFill()
-                    .ignoresSafeArea()
-                    .blur(radius: 55)
-                    .opacity(0.55)
-            }
-            LinearGradient(
-                colors: [.black.opacity(0.25), .black.opacity(0.72)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea()
-        }
-    }
-
-    private var artworkView: some View {
-        GeometryReader { geo in
-            let size = min(geo.size.width - 56, geo.size.height)
-            ZStack {
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .fill(Color.white.opacity(0.10))
-                if let artwork = controller.artwork {
-                    Image(uiImage: artwork)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Image(systemName: "music.note")
-                        .font(.system(size: 84, weight: .semibold))
-                        .foregroundColor(accent)
-                }
-            }
-            .frame(width: size, height: size)
-            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .shadow(color: .black.opacity(0.45), radius: 28, y: 14)
-            .scaleEffect(controller.isPlaying ? 1 : 0.94)
-            .animation(.spring(response: 0.45, dampingFraction: 0.82), value: controller.isPlaying)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(maxHeight: 390)
-    }
-
-    private var materialSeek: some View {
-        VStack(spacing: 8) {
-            GeometryReader { geo in
-                let progress = controller.duration > 0
-                    ? min(1, max(0, (scrubbing ? scrubValue : controller.current) / controller.duration))
-                    : 0
-                let bars = 56
-                HStack(alignment: .center, spacing: 3) {
-                    ForEach(0..<bars, id: \.self) { index in
-                        let seed = abs(sin(Double(index) * 12.9898 + Double(displayTitle.count))) 
-                        let height = 6 + seed * 22
-                        Capsule()
-                            .fill(Double(index) / Double(bars) <= progress ? accent : Color.white.opacity(0.28))
-                            .frame(width: max(2, (geo.size.width - CGFloat(bars - 1) * 3) / CGFloat(bars)), height: height)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            scrubbing = true
-                            let fraction = min(1, max(0, value.location.x / max(1, geo.size.width)))
-                            scrubValue = fraction * controller.duration
-                        }
-                        .onEnded { _ in
-                            scrubbing = false
-                            controller.seek(to: scrubValue)
-                        }
-                )
-            }
-            .frame(height: 34)
-            HStack {
-                Text(timeText(scrubbing ? scrubValue : controller.current))
-                Spacer()
-                Text("-\(timeText(max(0, controller.duration - (scrubbing ? scrubValue : controller.current))))")
-            }
-            .font(.caption.monospacedDigit().weight(.semibold))
-            .foregroundColor(.white.opacity(0.72))
-        }
-    }
-
-    private var materialTransport: some View {
-        HStack(spacing: 0) {
-            Button { controller.shuffle.toggle() } label: {
-                Image(systemName: "shuffle")
-                    .font(.title3.weight(.semibold))
-                    .foregroundColor(controller.shuffle ? accent : .white.opacity(0.72))
-                    .frame(maxWidth: .infinity)
-            }
-            Button(action: controller.previous) {
-                Image(systemName: "backward.end.fill")
-                    .font(.system(size: 28))
-                    .frame(width: 62, height: 62)
-                    .background(Color.white.opacity(0.12), in: Circle())
-                    .frame(maxWidth: .infinity)
-            }
-            .disabled(!controller.canPrevious)
-            Button { controller.toggle() } label: {
-                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 34, weight: .bold))
-                    .foregroundColor(Color(red: 0.10, green: 0.16, blue: 0.11))
-                    .frame(width: 82, height: 82)
-                    .background(accent, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-            }
-            .frame(maxWidth: .infinity)
-            Button(action: controller.next) {
-                Image(systemName: "forward.end.fill")
-                    .font(.system(size: 28))
-                    .frame(width: 62, height: 62)
-                    .background(Color.white.opacity(0.12), in: Circle())
-                    .frame(maxWidth: .infinity)
-            }
-            .disabled(!controller.canNext)
-            Button {
-                controller.repeatMode = controller.repeatMode == .off ? .all : controller.repeatMode == .all ? .one : .off
-            } label: {
-                Image(systemName: controller.repeatMode == .one ? "repeat.1" : "repeat")
-                    .font(.title3.weight(.semibold))
-                    .foregroundColor(controller.repeatMode == .off ? .white.opacity(0.72) : accent)
-                    .frame(maxWidth: .infinity)
-            }
-        }
-        .foregroundColor(.white)
-    }
-
-    private func footerButton(_ icon: String, active: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.title3)
-                .foregroundColor(active ? accent : .white.opacity(0.85))
-                .frame(maxWidth: .infinity, minHeight: 44)
-        }
-    }
-
-    private var queueSheet: some View {
-        NavigationStack {
-            List {
-                ForEach(Array(controller.queue.enumerated()), id: \.element.id) { index, item in
-                    Button {
-                        controller.playQueueItem(at: index)
-                        showQueue = false
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: index == controller.queueIndex ? "speaker.wave.2.fill" : item.isVideo ? "play.rectangle" : "music.note")
-                                .foregroundColor(index == controller.queueIndex ? accent : .secondary)
-                                .frame(width: 28)
-                            Text((item.title as NSString).deletingPathExtension)
-                                .lineLimit(1)
-                                .foregroundColor(.primary)
-                            Spacer()
-                            if !item.lyrics.isEmpty {
-                                Image(systemName: "quote.bubble")
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Queue")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showQueue = false }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
-    // MARK: - Shared menus and helpers
-
-    private var speedMenu: some View {
-        Menu {
-            ForEach([Float(0.75), 1, 1.25, 1.5, 2], id: \.self) { value in
-                Button {
-                    controller.setRate(value)
-                    scheduleHide()
-                } label: {
-                    Label(value == 1 ? "Normal speed" : "\(String(format: "%g", value))×",
-                          systemImage: controller.rate == value ? "checkmark" : "speedometer")
-                }
-            }
-        } label: {
-            Text(controller.rate == 1 ? "1×" : "\(String(format: "%g", controller.rate))×")
-                .font(.subheadline.weight(.bold))
-                .foregroundColor(.white)
-                .frame(minWidth: 44, minHeight: 42)
-        }
-    }
-
-    private var trackMenu: some View {
-        Menu {
-            Menu {
-                ForEach(controller.audioTracks, id: \.index) { track in
-                    Button {
-                        controller.setAudioTrack(track.index)
-                    } label: {
-                        Label(track.name, systemImage: controller.currentAudioTrack == track.index ? "checkmark" : "speaker.wave.2")
-                    }
-                }
-            } label: {
-                Label("Audio track", systemImage: "speaker.wave.2")
-            }
-            Menu {
-                Button {
-                    controller.setSubtitleTrack(-1)
-                } label: {
-                    Label("Off", systemImage: controller.currentSubtitleTrack == -1 ? "checkmark" : "captions.bubble")
-                }
-                ForEach(controller.subtitleTracks, id: \.index) { track in
-                    Button {
-                        controller.setSubtitleTrack(track.index)
-                    } label: {
-                        Label(track.name, systemImage: controller.currentSubtitleTrack == track.index ? "checkmark" : "captions.bubble")
-                    }
-                }
-                if let subtitles = controller.currentItem?.subtitles, !subtitles.isEmpty {
-                    Divider()
-                    ForEach(subtitles) { option in
-                        Button {
-                            controller.loadExternalSubtitle(option)
-                        } label: {
-                            Label(option.name, systemImage: "doc.text")
-                        }
-                    }
-                }
-            } label: {
-                Label("Subtitles", systemImage: "captions.bubble")
-            }
-            Menu {
-                ForEach([-2000, -1000, -500, 0, 500, 1000, 2000], id: \.self) { value in
-                    Button {
-                        controller.setSubtitleDelay(value)
-                    } label: {
-                        Label(value == 0 ? "No delay" : "\(value > 0 ? "+" : "")\(value) ms",
-                              systemImage: controller.subtitleDelay == value ? "checkmark" : "timer")
-                    }
-                }
-            } label: {
-                Label("Subtitle delay", systemImage: "timer")
-            }
-            Menu {
-                ForEach([75, 100, 125, 150, 200], id: \.self) { value in
-                    Button {
-                        controller.subtitleScale = value
-                    } label: {
-                        Label("\(value)%", systemImage: controller.subtitleScale == value ? "checkmark" : "textformat.size")
-                    }
-                }
-            } label: {
-                Label("Subtitle size", systemImage: "textformat.size")
-            }
-        } label: {
-            Image(systemName: "captions.bubble")
-                .font(.title3)
-                .foregroundColor(.white)
-                .frame(width: 42, height: 42)
-        }
-    }
-
-    private func scheduleHide() {
-        hideTask?.cancel()
-        guard isVideo, showControls, !locked else { return }
-        hideTask = Task {
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
-            if !Task.isCancelled {
-                await MainActor.run {
-                    withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
-                }
-            }
-        }
-    }
-
-    private func flashGesture(_ text: String) {
-        gestureText = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-            if gestureText == text { gestureText = "" }
-        }
-    }
-
-    private func setSystemVolume(_ delta: Float) {
-        let volumeView = MPVolumeView(frame: .zero)
-        if let slider = volumeView.subviews.compactMap({ $0 as? UISlider }).first {
-            slider.value = min(1, max(0, slider.value + delta))
-        }
-    }
-
-    private func setOrientation(_ orientation: UIInterfaceOrientationMask) {
-        AppDelegate.orientationLock = orientation
-        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientation))
-            scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-        }
-    }
-
-    private func timeText(_ seconds: Double) -> String {
-        guard seconds.isFinite && seconds > 0 else { return "0:00" }
-        let total = Int(seconds)
-        let hours = total / 3600
-        let minutes = (total % 3600) / 60
-        let secs = total % 60
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, secs)
-        }
-        return String(format: "%d:%02d", minutes, secs)
     }
 }
 
+// MARK: - Floating MiniPlayerView
+
 struct MiniPlayerView: View {
     @ObservedObject private var controller = MediaController.shared
+    @ObservedObject private var themeStore = ThemeStore.shared
 
     var body: some View {
         if controller.hasMedia && !controller.isExpanded {
+            let accentColor = themeStore.current.accent
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1480,45 +1154,75 @@ struct MiniPlayerView: View {
                         Image(uiImage: artwork).resizable().scaledToFill()
                     } else {
                         Image(systemName: controller.currentItem?.isVideo == true ? "play.rectangle.fill" : "music.note")
-                            .foregroundColor(Theme.sage)
+                            .foregroundColor(accentColor)
                     }
                 }
-                .frame(width: 48, height: 48)
+                .frame(width: 46, height: 46)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                VStack(alignment: .leading, spacing: 3) {
+
+                VStack(alignment: .leading, spacing: 4) {
                     Text(controller.title.isEmpty ? (controller.currentItem?.title ?? "Playing") : controller.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(Theme.text)
                         .lineLimit(1)
-                    ProgressView(value: min(max(controller.current, 0), max(1, controller.duration)), total: max(1, controller.duration))
-                        .tint(Theme.sage)
+                    if !controller.artist.isEmpty {
+                        Text(controller.artist)
+                            .font(.caption2)
+                            .foregroundColor(Theme.softText)
+                            .lineLimit(1)
+                    }
+                    GeometryReader { g in
+                        let frac = controller.duration > 0 ? min(1, max(0, controller.current / controller.duration)) : 0
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.14))
+                            Capsule().fill(accentColor).frame(width: g.size.width * frac)
+                        }
+                    }
+                    .frame(height: 3)
                 }
-                Button { controller.previous() } label: {
-                    Image(systemName: "backward.end.fill")
-                }
-                .disabled(!controller.canPrevious)
-                Button { controller.toggle() } label: {
-                    Image(systemName: controller.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 38))
-                        .foregroundColor(Theme.sage)
-                }
-                Button { controller.next() } label: {
-                    Image(systemName: "forward.end.fill")
-                }
-                .disabled(!controller.canNext)
-                Button { controller.close() } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(Theme.softText)
+
+                HStack(spacing: 10) {
+                    Button { controller.previous() } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.subheadline)
+                    }
+                    .disabled(!controller.canPrevious)
+                    .opacity(controller.canPrevious ? 1 : 0.35)
+
+                    Button {
+                        Theme.haptic(.light)
+                        controller.toggle()
+                    } label: {
+                        Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(.black)
+                            .frame(width: 36, height: 36)
+                            .background(accentColor, in: Circle())
+                    }
+
+                    Button { controller.next() } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.subheadline)
+                    }
+                    .disabled(!controller.canNext)
+                    .opacity(controller.canNext ? 1 : 0.35)
+
+                    Button { controller.close() } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(Theme.softText)
+                            .frame(width: 24, height: 24)
+                    }
                 }
             }
             .foregroundColor(Theme.text)
-            .padding(10)
-            .background(Theme.raisedCard.opacity(0.97), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.outline, lineWidth: 1))
-            .shadow(color: Color.black.opacity(0.25), radius: 12, x: 0, y: 4)
             .padding(.horizontal, 12)
-            .padding(.bottom, 6)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(Theme.raisedCard.opacity(0.75), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(accentColor.opacity(0.28), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.32), radius: 14, x: 0, y: 6)
+            .padding(.horizontal, 12)
             .onTapGesture {
                 controller.isExpanded = true
             }
@@ -1526,6 +1230,7 @@ struct MiniPlayerView: View {
     }
 }
 
+// MARK: - Artwork Color Extraction
 
 extension UIImage {
     var averageColor: UIColor? {
@@ -1539,10 +1244,26 @@ extension UIImage {
         CIContext().render(output, toBitmap: &bitmap, rowBytes: 4,
                            bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
                            format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
-        // Lift dark artwork colours toward a Material tonal accent.
         let lift: (UInt8) -> CGFloat = { value in
             min(1, CGFloat(value) / 255 * 0.72 + 0.34)
         }
         return UIColor(red: lift(bitmap[0]), green: lift(bitmap[1]), blue: lift(bitmap[2]), alpha: 1)
+    }
+
+    var darkDominantColor: UIColor? {
+        guard let input = CIImage(image: self) else { return nil }
+        let extent = input.extent
+        guard let filter = CIFilter(name: "CIAreaAverage", parameters: [
+            kCIInputImageKey: input,
+            kCIInputExtentKey: CIVector(cgRect: extent)
+        ]), let output = filter.outputImage else { return nil }
+        var bitmap = [UInt8](repeating: 0, count: 4)
+        CIContext().render(output, toBitmap: &bitmap, rowBytes: 4,
+                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                           format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        let darken: (UInt8) -> CGFloat = { value in
+            max(0.04, CGFloat(value) / 255 * 0.32)
+        }
+        return UIColor(red: darken(bitmap[0]), green: darken(bitmap[1]), blue: darken(bitmap[2]), alpha: 1)
     }
 }
