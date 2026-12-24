@@ -976,6 +976,7 @@ struct SettingsView: View {
 @main
 struct RouterFilesApp: App {
     @StateObject private var model = Model()
+    @StateObject private var store = Store()
     @AppStorage("theme") private var theme = 2
     @State private var tab = 1
 
