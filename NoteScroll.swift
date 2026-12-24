@@ -67,9 +67,13 @@ final class NoteScrollContainerView: UIView {
     let webView: WKWebView
     private let thumbHitArea = UIView()
     private let thumb = UIView()
+    private let pageLabel = UILabel()
+    var totalPages = 1
     private var observations: [NSKeyValueObservation] = []
     private var hideWorkItem: DispatchWorkItem?
     private var isDraggingThumb = false
+
+    var zoomKey = "rf_note_zoom"
 
     init(webView: WKWebView) {
         self.webView = webView
@@ -83,6 +87,14 @@ final class NoteScrollContainerView: UIView {
         thumbHitArea.backgroundColor = .clear
         thumbHitArea.addSubview(thumb)
         addSubview(thumbHitArea)
+        pageLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        pageLabel.textColor = .white
+        pageLabel.textAlignment = .center
+        pageLabel.backgroundColor = UIColor.black.withAlphaComponent(0.62)
+        pageLabel.layer.cornerRadius = 14
+        pageLabel.layer.masksToBounds = true
+        pageLabel.alpha = 0
+        addSubview(pageLabel)
 
         webView.scrollView.showsVerticalScrollIndicator = false
         webView.scrollView.showsHorizontalScrollIndicator = false
@@ -99,6 +111,10 @@ final class NoteScrollContainerView: UIView {
             },
             webView.scrollView.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
                 self?.updateThumb(show: false)
+            },
+            webView.scrollView.observe(\.zoomScale, options: [.new]) { [weak self] scrollView, _ in
+                guard let self else { return }
+                UserDefaults.standard.set(Double(scrollView.zoomScale), forKey: self.zoomKey)
             }
         ]
     }
@@ -174,11 +190,15 @@ final class NoteScrollContainerView: UIView {
         let pillWidth: CGFloat = isDraggingThumb ? 10 : 6
         thumb.frame = CGRect(x: 30 - pillWidth - 3, y: 0, width: pillWidth, height: thumbHeight)
         thumb.layer.cornerRadius = pillWidth / 2
+        let page = min(totalPages, max(1, Int(fraction * Double(max(1, totalPages - 1))) + 1))
+        pageLabel.text = "Page \(page) of \(totalPages)"
+        pageLabel.frame = CGRect(x: bounds.width - 132, y: min(bounds.height - 44, max(8, thumbY + thumbHeight / 2 - 14)), width: 92, height: 28)
 
         if show || isDraggingThumb {
             hideWorkItem?.cancel()
             UIView.animate(withDuration: 0.15) {
                 self.thumbHitArea.alpha = 1
+                self.pageLabel.alpha = self.isDraggingThumb ? 1 : 0
             }
             if !isDraggingThumb {
                 scheduleHide()
@@ -192,6 +212,7 @@ final class NoteScrollContainerView: UIView {
             guard let self, !self.isDraggingThumb else { return }
             UIView.animate(withDuration: 0.35) {
                 self.thumbHitArea.alpha = 0
+                self.pageLabel.alpha = 0
             }
         }
         hideWorkItem = work
@@ -393,6 +414,14 @@ struct NoteScrollView: UIViewRepresentable {
         try? buildHTML().write(to: htmlURL, atomically: true, encoding: .utf8)
         view.loadFileURL(htmlURL, allowingReadAccessTo: dir)
         let container = NoteScrollContainerView(webView: view)
+        container.totalPages = count
+        container.zoomKey = "rf_note_zoom_" + dir.path
+        let savedZoom = UserDefaults.standard.double(forKey: container.zoomKey)
+        if savedZoom > 1 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                view.scrollView.setZoomScale(CGFloat(savedZoom), animated: false)
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             container.flashScrollbar()
         }

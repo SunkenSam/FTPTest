@@ -3,6 +3,7 @@ import UIKit
 import PDFKit
 import WebKit
 import CryptoKit
+import AVFoundation
 
 let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("view")
 let photoTypes: Set<String> = ["jpg", "jpeg", "png", "heic", "gif", "webp"]
@@ -43,6 +44,109 @@ func downsampledThumbnail(at url: URL, maxPixel: CGFloat = 160) -> UIImage? {
     }
 }
 
+
+func pruneCacheIfNeeded() {
+    let limitMB = UserDefaults.standard.integer(forKey: "cacheLimitMB")
+    let limit = Int64(limitMB > 0 ? limitMB : 1024) * 1024 * 1024
+    guard cacheSize() > limit,
+          let dirs = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return }
+    let sorted = dirs.sorted {
+        let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        return a < b
+    }
+    for dir in sorted {
+        if cacheSize() <= limit { break }
+        try? FileManager.default.removeItem(at: dir)
+    }
+}
+
+private let thumbnailGate = DispatchSemaphore(value: 3)
+
+struct RemoteThumbnailView: View {
+    let folder: String
+    let item: Item
+    let size: CGFloat
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        if isVideoFile(item.name) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: size * 0.22, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(size * 0.08)
+                                .background(Color.black.opacity(0.55), in: Circle())
+                                .padding(3)
+                        }
+                    }
+            } else {
+                FileBadge(name: item.name, size: size)
+            }
+        }
+        .task(id: join(folder, item.name)) {
+            await load()
+        }
+    }
+
+    private func load() async {
+        let remote = join(folder, item.name)
+        if let cached = cachedImageThumbnail(remote: remote, size: item.size, stamp: item.stamp, name: item.name) {
+            image = cached
+            return
+        }
+        guard photoTypes.contains(ext(item.name)) || ["mp4", "mov", "m4v"].contains(ext(item.name)) else { return }
+        let key = cacheKey(remote: remote, size: item.size, stamp: item.stamp)
+        let thumbDir = cacheDir.appendingPathComponent("thumbs")
+        let thumbFile = thumbDir.appendingPathComponent(key + ".jpg")
+        if let saved = UIImage(contentsOfFile: thumbFile.path) {
+            image = saved
+            return
+        }
+        guard let url = FTPStreamProxy.shared.url(remote: remote, size: item.size, name: item.name) else { return }
+        let loaded: UIImage? = await Task.detached(priority: .utility) {
+            thumbnailGate.wait()
+            defer { thumbnailGate.signal() }
+            if photoTypes.contains(ext(item.name)) {
+                var request = URLRequest(url: url)
+                request.setValue("bytes=0-1048575", forHTTPHeaderField: "Range")
+                request.timeoutInterval = 20
+                if let (data, _) = try? await URLSession.shared.data(for: request),
+                   let img = UIImage(data: data) {
+                    return img
+                }
+                if item.size <= 8 * 1024 * 1024,
+                   let (data, _) = try? await URLSession.shared.data(from: url) {
+                    return UIImage(data: data)
+                }
+                return nil
+            }
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 240, height: 240)
+            if let cg = try? generator.copyCGImage(at: CMTime(seconds: 1, preferredTimescale: 600), actualTime: nil) {
+                return UIImage(cgImage: cg)
+            }
+            return nil
+        }.value
+        guard let loaded else { return }
+        image = loaded
+        try? FileManager.default.createDirectory(at: thumbDir, withIntermediateDirectories: true)
+        if let jpeg = loaded.jpegData(compressionQuality: 0.72) {
+            try? jpeg.write(to: thumbFile, options: .atomic)
+        }
+        pruneCacheIfNeeded()
+    }
+}
+
 struct CacheRow: View {
     @State var size: Int64 = 0
     var body: some View {
@@ -70,7 +174,7 @@ struct CacheRow: View {
             }
             .disabled(size == 0)
         }
-        .onAppear { size = cacheSize() }
+        .onAppear { pruneCacheIfNeeded(); size = cacheSize() }
     }
 }
 
@@ -99,6 +203,8 @@ struct ViewerView: View {
     @State private var noteSizes: [PageSize] = []
     @State private var jumpTarget: Int?
     @State private var showJump = false
+    @State private var showNoteSearch = false
+    @State private var noteSearchText = ""
     @State private var jumpText = ""
     @State private var showChrome = true
     @State private var flag = Flag()
@@ -122,6 +228,40 @@ struct ViewerView: View {
     private var canPreviousMedia: Bool { (siblingIndex ?? 0) > 0 }
     private var canNextMedia: Bool { (siblingIndex ?? Int.max) < siblings.count - 1 }
     private var isStarred: Bool { currentLocalURL == nil && store.isStarred(remotePath) }
+    private var mediaQueue: [MediaQueueItem] {
+        let folderItems = model.visited[folder] ?? siblings
+        let subtitleItems = folderItems.filter { ["srt", "ass", "ssa", "vtt", "sub"].contains(ext($0.name)) }
+        return siblings.compactMap { sibling in
+            let url: URL?
+            if let local = localURLs[sibling.name] ?? (sibling.name == item.name ? localURL : nil) {
+                url = local
+            } else {
+                url = FTPStreamProxy.shared.url(remote: join(folder, sibling.name), size: sibling.size, name: sibling.name)
+            }
+            guard let url else { return nil }
+            let base = (sibling.name as NSString).deletingPathExtension.lowercased()
+            let subtitles = subtitleItems.compactMap { subtitle -> MediaSubtitleOption? in
+                let subtitleBase = (subtitle.name as NSString).deletingPathExtension.lowercased()
+                guard subtitleBase == base || subtitleBase.hasPrefix(base + ".") || subtitleBase.hasPrefix(base + "-") else { return nil }
+                let subtitleURL: URL?
+                if let local = localURLs[subtitle.name] {
+                    subtitleURL = local
+                } else {
+                    subtitleURL = FTPStreamProxy.shared.url(remote: join(folder, subtitle.name), size: subtitle.size, name: subtitle.name)
+                }
+                return subtitleURL.map { MediaSubtitleOption(name: subtitle.name, url: $0) }
+            }
+            let key = (localURLs[sibling.name] ?? (sibling.name == item.name ? localURL : nil)).map { "local|\($0.path)" }
+                ?? cacheKey(remote: join(folder, sibling.name), size: sibling.size, stamp: sibling.stamp)
+            return MediaQueueItem(
+                title: sibling.name,
+                url: url,
+                isVideo: isVideoFile(sibling.name),
+                resumeKey: "rf_media_pos_" + key,
+                subtitles: subtitles
+            )
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -161,19 +301,10 @@ struct ViewerView: View {
                 )
                 .id(dir)
                 .ignoresSafeArea(edges: .bottom)
-            } else if isMedia, let mediaURL {
-                MediaPlayerView(
-                    url: mediaURL,
-                    title: item.name,
-                    isVideo: isVideoFile(item.name),
-                    resumeKey: "rf_media_pos_" + fileKey,
-                    canPrevious: canPreviousMedia,
-                    canNext: canNextMedia,
-                    onPrevious: { move(-1) },
-                    onNext: { move(1) }
-                )
-                .id(item.id)
-                .ignoresSafeArea(edges: .bottom)
+            } else if isMedia, mediaURL != nil {
+                MediaPlayerView(queue: mediaQueue, startIndex: siblingIndex ?? 0)
+                    .id(item.id)
+                    .ignoresSafeArea(edges: .bottom)
             } else if isPhoto, let img = photoImage {
                 PhotoZoomView(
                     image: img,
@@ -213,7 +344,7 @@ struct ViewerView: View {
             }
 
             // Floating Chrome Overlay
-            if showChrome {
+            if showChrome && !isMedia {
                 VStack {
                     topBar
                     Spacer()
@@ -226,6 +357,11 @@ struct ViewerView: View {
         }
         .statusBarHidden(!showChrome)
         .onAppear { load() }
+        .alert("Search in note", isPresented: $showNoteSearch) {
+            TextField("Text", text: $noteSearchText)
+            Button("Search") { searchNote() }
+            Button("Cancel", role: .cancel) {}
+        }
         .alert("Jump to page", isPresented: $showJump) {
             TextField("1–\(max(1, totalPages))", text: $jumpText)
                 .keyboardType(.numberPad)
@@ -288,6 +424,13 @@ struct ViewerView: View {
                     } label: {
                         Label("Jump to page…", systemImage: "arrow.right.doc.on.clipboard")
                     }
+                    if noteDir != nil {
+                        Button {
+                            showNoteSearch = true
+                        } label: {
+                            Label("Search in note…", systemImage: "magnifyingglass")
+                        }
+                    }
                 }
             } label: {
                 Image(systemName: "ellipsis")
@@ -343,6 +486,32 @@ struct ViewerView: View {
             }
         }
         .padding(.bottom, 16)
+    }
+
+    private func searchNote() {
+        let query = noteSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, let dir = noteDir else { return }
+        status = "Searching note…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var found: Int?
+            for pageNumber in 1...max(1, totalPages) {
+                let file = dir.appendingPathComponent("\(pageNumber).svg")
+                if let text = try? String(contentsOf: file, encoding: .utf8),
+                   text.localizedCaseInsensitiveContains(query) {
+                    found = pageNumber
+                    break
+                }
+            }
+            DispatchQueue.main.async {
+                if let found {
+                    jumpTarget = found
+                    page = found
+                    status = ""
+                } else {
+                    status = "No match found in this note."
+                }
+            }
+        }
     }
 
     private func toggleChrome() {
