@@ -698,7 +698,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
         if isVideo && chapters.isEmpty && duration > 0 {
             let titleIdx = vlc.currentTitleIndex
             if titleIdx >= 0,
-               let rawChapters = vlc.chapterDescriptionsOfTitle(titleIdx) as? [[String: Any]],
+               let rawChapters = vlc.chapterDescriptions(ofTitle: titleIdx) as? [[String: Any]],
                rawChapters.count > 1 {
                 var parsed: [VideoChapter] = []
                 for (i, ch) in rawChapters.enumerated() {
@@ -786,14 +786,18 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
             }
 
             guard !Task.isCancelled else { return }
+            let resolvedImage = foundImage
+            let resolvedArtist = foundArtist
+            let resolvedTitle = foundTitle
+            let controller = self
             await MainActor.run {
-                guard let self, self.currentURL == url else { return }
-                if self.artwork == nil, let foundImage { self.artwork = foundImage }
-                if self.artist.isEmpty, let foundArtist { self.artist = foundArtist }
-                if let foundTitle, !foundTitle.isEmpty, self.title == self.currentItem?.title {
-                    self.title = foundTitle
+                guard let controller, controller.currentURL == url else { return }
+                if controller.artwork == nil, let resolvedImage { controller.artwork = resolvedImage }
+                if controller.artist.isEmpty, let resolvedArtist { controller.artist = resolvedArtist }
+                if let resolvedTitle, !resolvedTitle.isEmpty, controller.title == controller.currentItem?.title {
+                    controller.title = resolvedTitle
                 }
-                self.updateNowPlaying()
+                controller.updateNowPlaying()
             }
         }
     }
