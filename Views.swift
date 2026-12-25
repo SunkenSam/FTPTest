@@ -1222,6 +1222,8 @@ struct SettingsView: View {
                         .softCard()
                     }
 
+                    DriveSettingsCard()
+
                     // Appearance & VyseTV Theme System
                     VStack(alignment: .leading, spacing: 14) {
                         Theme.sectionTitle("Appearance")
@@ -1354,6 +1356,9 @@ struct RouterFilesApp: App {
                 BrowseView()
                     .tabItem { Label("Browse", systemImage: "folder") }
                     .tag(1)
+                DriveView()
+                    .tabItem { Label("Drive", systemImage: "externaldrive.badge.icloud") }
+                    .tag(5)
                 TransfersView()
                     .tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }
                     .tag(2)
@@ -1381,6 +1386,60 @@ struct RouterFilesApp: App {
             .onChange(of: themeStore.selectedId) { _ in
                 themeStore.applyGlobalBarAppearance()
             }
+        }
+    }
+}
+
+struct DriveSettingsCard: View {
+    @ObservedObject private var drive = DriveStore.shared
+    @AppStorage("googleClientID") private var clientID = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Theme.sectionTitle("Google Drive")
+            VStack(spacing: 12) {
+                TextField("iOS OAuth Client ID", text: $clientID)
+                    .font(.caption)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .foregroundColor(Theme.text)
+                Divider().background(Theme.outline)
+                if drive.signedIn {
+                    HStack {
+                        Label(drive.email.isEmpty ? "Signed in" : drive.email, systemImage: "checkmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundColor(Theme.sage)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Sign out", role: .destructive) { drive.signOut() }
+                    }
+                } else {
+                    Button {
+                        drive.signIn()
+                    } label: {
+                        HStack {
+                            if drive.busy { ProgressView().tint(Color.black) }
+                            Text("Sign in with Google")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundColor(Color(UIColor(red: 0.11, green: 0.13, blue: 0.11, alpha: 1)))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Theme.sage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .disabled(clientID.trimmingCharacters(in: .whitespaces).isEmpty || drive.busy)
+                }
+                if !drive.error.isEmpty {
+                    Text(drive.error)
+                        .font(.caption)
+                        .foregroundColor(Theme.rose)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("Read-only Drive access. Media streams in exact ranges direct from Google Drive, like Folio — no whole-file download fallback.")
+                    .font(.caption)
+                    .foregroundColor(Theme.softText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .softCard()
         }
     }
 }
