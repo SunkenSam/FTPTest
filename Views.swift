@@ -1393,15 +1393,28 @@ struct RouterFilesApp: App {
 struct DriveSettingsCard: View {
     @ObservedObject private var drive = DriveStore.shared
     @AppStorage("googleClientID") private var clientID = ""
+    @AppStorage("googleDriveAuthSite") private var authSite = "https://folio-auth.pages.dev"
+    @AppStorage("googleDriveSealedClient") private var sealedClient = ""
+    @State private var connectionCode = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Theme.sectionTitle("Google Drive")
             VStack(spacing: 12) {
-                TextField("iOS OAuth Client ID", text: $clientID)
+                TextField("Folio Google OAuth Client ID", text: $clientID)
                     .font(.caption)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .foregroundColor(Theme.text)
+                Divider().background(Theme.outline)
+                TextField("Auth site", text: $authSite)
+                    .font(.caption)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .foregroundColor(Theme.text)
+                Divider().background(Theme.outline)
+                SecureField("Sealed client (from Folio, optional)", text: $sealedClient)
+                    .font(.caption)
                     .foregroundColor(Theme.text)
                 Divider().background(Theme.outline)
                 if drive.signedIn {
@@ -1434,7 +1447,20 @@ struct DriveSettingsCard: View {
                         .foregroundColor(Theme.rose)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("Read-only Drive access. Media streams in exact ranges direct from Google Drive, like Folio — no whole-file download fallback.")
+                HStack(spacing: 10) {
+                    TextField("Folio connection code", text: $connectionCode)
+                        .font(.caption)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .foregroundColor(Theme.text)
+                    Button("Apply") {
+                        drive.applyConnectionCode(connectionCode)
+                        connectionCode = ""
+                    }
+                    .disabled(connectionCode.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .foregroundColor(Theme.sage)
+                }
+                Text("Uses the same Folio Auth site and read-only Drive access. Media streams in exact ranges direct from Google Drive, like Folio — no whole-file download fallback.")
                     .font(.caption)
                     .foregroundColor(Theme.softText)
                     .frame(maxWidth: .infinity, alignment: .leading)
