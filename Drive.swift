@@ -88,7 +88,7 @@ final class DriveStore: NSObject, ObservableObject, ASWebAuthenticationPresentat
         UserDefaults.standard.set(state, forKey: "googleDriveAuthState")
         var components = URLComponents(string: authSite)!
         components.queryItems = [
-            URLQueryItem(name: "o", value: "routerfiles://auth"),
+            URLQueryItem(name: "o", value: "https://folio-pwa.pages.dev"),
             URLQueryItem(name: "cid", value: clientID),
             URLQueryItem(name: "state", value: state),
             URLQueryItem(name: "r", value: "routerfiles://auth")
