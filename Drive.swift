@@ -60,7 +60,7 @@ enum DriveKeychain {
 final class DriveStore: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     static let shared = DriveStore()
 
-    @Published var signedIn = !DriveKeychain.load("refreshToken").isEmpty
+    @Published var signedIn = !DriveKeychain.load("refreshToken").isEmpty || !DriveKeychain.load("refreshSession").isEmpty
     @Published var email = UserDefaults.standard.string(forKey: "googleDriveEmail") ?? ""
     @Published var busy = false
     @Published var error = ""
@@ -79,43 +79,38 @@ final class DriveStore: NSObject, ObservableObject, ASWebAuthenticationPresentat
     func signIn() {
         error = ""
         guard !clientID.isEmpty else {
-            error = "Add the iOS OAuth Client ID in Settings first."
+            error = "Paste the same Google OAuth Client ID used in Folio Settings."
             return
         }
-        verifier = Self.randomURLSafe(64)
-        let challenge = Data(SHA256.hash(data: Data(verifier.utf8)))
-            .base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        var components = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
+        let authSite = UserDefaults.standard.string(forKey: "googleDriveAuthSite") ?? "https://folio-auth.pages.dev"
+        let sealed = UserDefaults.standard.string(forKey: "googleDriveSealedClient") ?? ""
+        let state = Self.randomURLSafe(32)
+        UserDefaults.standard.set(state, forKey: "googleDriveAuthState")
+        var components = URLComponents(string: authSite)!
         components.queryItems = [
-            URLQueryItem(name: "client_id", value: clientID),
-            URLQueryItem(name: "redirect_uri", value: "\(reversedClientID):/oauth2redirect"),
-            URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "scope", value: "openid email https://www.googleapis.com/auth/drive.readonly"),
-            URLQueryItem(name: "code_challenge", value: challenge),
-            URLQueryItem(name: "code_challenge_method", value: "S256"),
-            URLQueryItem(name: "access_type", value: "offline"),
-            URLQueryItem(name: "prompt", value: "consent")
+            URLQueryItem(name: "o", value: "routerfiles://auth"),
+            URLQueryItem(name: "cid", value: clientID),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "r", value: "routerfiles://auth")
         ]
+        if !sealed.isEmpty {
+            components.queryItems?.append(URLQueryItem(name: "sc", value: sealed))
+        }
+        if !email.isEmpty {
+            components.queryItems?.append(URLQueryItem(name: "hint", value: email))
+        }
         guard let url = components.url else { return }
         busy = true
-        let session = ASWebAuthenticationSession(url: url, callbackURLScheme: reversedClientID) { [weak self] callback, authError in
+        let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "routerfiles") { [weak self] callback, authError in
             Task { @MainActor in
                 guard let self else { return }
                 self.busy = false
+                if let callback, await self.handleFolioCallback(callback) {
+                    return
+                }
                 if let authError {
-                    self.error = authError.localizedDescription
-                    return
+                    self.error = "Folio Auth did not return automatically. Copy the connection code from the auth page and paste it below. (\(authError.localizedDescription))"
                 }
-                guard let callback,
-                      let code = URLComponents(url: callback, resolvingAgainstBaseURL: false)?
-                        .queryItems?.first(where: { $0.name == "code" })?.value else {
-                    self.error = "Google sign-in did not return a code."
-                    return
-                }
-                await self.exchange(code: code)
             }
         }
         session.presentationContextProvider = self
@@ -124,9 +119,61 @@ final class DriveStore: NSObject, ObservableObject, ASWebAuthenticationPresentat
         session.start()
     }
 
+    func applyConnectionCode(_ code: String) {
+        error = ""
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = Data(base64Encoded: trimmed),
+              let payload = try? JSONDecoder().decode(FolioPayload.self, from: data) else {
+            error = "Invalid Folio connection code."
+            return
+        }
+        Task { await saveFolioPayload(payload) }
+    }
+
+    private struct FolioPayload: Decodable {
+        let type: String?
+        let state: String?
+        let accessToken: String
+        let expiresIn: Double?
+        let issuedAt: Double?
+        let refreshSession: String?
+    }
+
+    private func handleFolioCallback(_ url: URL) async -> Bool {
+        let fragment = url.fragment ?? ""
+        let query = url.query ?? ""
+        for source in [fragment, query] {
+            let items = URLComponents(string: "x://x?\(source)")?.queryItems ?? []
+            if let raw = items.first(where: { $0.name == "folio_drive" })?.value,
+               let data = raw.data(using: .utf8),
+               let payload = try? JSONDecoder().decode(FolioPayload.self, from: data) {
+                await saveFolioPayload(payload)
+                return true
+            }
+        }
+        return false
+    }
+
+    private func saveFolioPayload(_ payload: FolioPayload) async {
+        if let expected = UserDefaults.standard.string(forKey: "googleDriveAuthState"),
+           let state = payload.state, state != expected {
+            error = "Folio Auth state mismatch. Start sign-in again."
+            return
+        }
+        DriveKeychain.save(payload.accessToken, account: "accessToken")
+        if let refreshSession = payload.refreshSession, !refreshSession.isEmpty {
+            DriveKeychain.save(refreshSession, account: "refreshSession")
+        }
+        let issued = payload.issuedAt.map { $0 / 1000 } ?? Date().timeIntervalSince1970
+        UserDefaults.standard.set(issued + (payload.expiresIn ?? 3600), forKey: "googleDriveTokenExpiry")
+        signedIn = true
+        do { try await loadEmail() } catch { self.error = error.localizedDescription }
+    }
+
     func signOut() {
         DriveKeychain.delete("accessToken")
         DriveKeychain.delete("refreshToken")
+        DriveKeychain.delete("refreshSession")
         UserDefaults.standard.removeObject(forKey: "googleDriveEmail")
         UserDefaults.standard.removeObject(forKey: "googleDriveTokenExpiry")
         signedIn = false
@@ -193,6 +240,34 @@ final class DriveStore: NSObject, ObservableObject, ASWebAuthenticationPresentat
         let current = DriveKeychain.load("accessToken")
         if !current.isEmpty && Date().timeIntervalSince1970 < expiry - 60 {
             return current
+        }
+        let refreshSession = DriveKeychain.load("refreshSession")
+        if !refreshSession.isEmpty {
+            let authSite = UserDefaults.standard.string(forKey: "googleDriveAuthSite") ?? "https://folio-auth.pages.dev"
+            var request = URLRequest(url: URL(string: authSite)!.appendingPathComponent("api/refresh"))
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["refreshSession": refreshSession])
+            let (data, response) = try await URLSession.shared.data(for: request)
+            struct Refresh: Decodable {
+                let accessToken: String?
+                let expiresIn: Double?
+                let issuedAt: Double?
+                let refreshSession: String?
+                let message: String?
+            }
+            let decoded = try? JSONDecoder().decode(Refresh.self, from: data)
+            guard (response as? HTTPURLResponse)?.statusCode == 200, let token = decoded?.accessToken else {
+                throw NSError(domain: "Drive", code: 401,
+                              userInfo: [NSLocalizedDescriptionKey: decoded?.message ?? "Folio Drive session expired. Sign in again."])
+            }
+            DriveKeychain.save(token, account: "accessToken")
+            if let next = decoded?.refreshSession, !next.isEmpty {
+                DriveKeychain.save(next, account: "refreshSession")
+            }
+            let issued = decoded?.issuedAt.map { $0 / 1000 } ?? Date().timeIntervalSince1970
+            UserDefaults.standard.set(issued + (decoded?.expiresIn ?? 3600), forKey: "googleDriveTokenExpiry")
+            return token
         }
         let refresh = DriveKeychain.load("refreshToken")
         guard !refresh.isEmpty, !clientID.isEmpty else {
