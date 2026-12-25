@@ -369,7 +369,7 @@ struct ViewerView: View {
                 .id(dir)
                 .ignoresSafeArea()
             } else if isMedia, mediaURL != nil {
-                MediaPlayerView(queue: mediaQueue, startIndex: siblingIndex ?? 0)
+                MediaPlayerView(queue: mediaQueue, startIndex: siblingIndex ?? 0, onMinimize: { MediaController.shared.isExpanded = false; dismiss() })
                     .id(item.id)
                     .ignoresSafeArea(.all)
             } else if isPhoto, let img = photoImage {
