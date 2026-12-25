@@ -4,7 +4,18 @@ import UIKit
 // MARK: - Mornye iOS Material Music Player (1-to-1 Parity)
 
 struct MusicPlayerView: View {
+    var onMinimize: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @State private var dragOffset: CGFloat = 0
+
+    private func minimize() {
+        controller.isExpanded = false
+        if let onMinimize {
+            onMinimize()
+        } else {
+            dismiss()
+        }
+    }
     @ObservedObject private var controller = MediaController.shared
     @ObservedObject private var themeStore = ThemeStore.shared
 
@@ -73,6 +84,7 @@ struct MusicPlayerView: View {
                     blurredForLyrics: showLyrics,
                     screenSize: geo.size
                 )
+                .drawingGroup()
                 .ignoresSafeArea()
 
                 VStack(spacing: 0) {
@@ -228,6 +240,28 @@ struct MusicPlayerView: View {
                 }
             }
         }
+        .offset(y: dragOffset)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onChanged { value in
+                    let dy = value.translation.height
+                    let dx = abs(value.translation.width)
+                    if dy > 0 && dy > dx * 1.6 {
+                        dragOffset = min(dy * 0.55, 220)
+                    }
+                }
+                .onEnded { value in
+                    let dy = value.translation.height
+                    let dx = abs(value.translation.width)
+                    if dy > 90 && dy > dx * 1.6 {
+                        Theme.haptic(.light)
+                        minimize()
+                    }
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                        dragOffset = 0
+                    }
+                }
+        )
         .ignoresSafeArea(.all)
         .sheet(isPresented: $showQueue) {
             MusicQueueSheet(accent: tonalAccent, darkSurface: darkSurface)
@@ -245,15 +279,17 @@ struct MusicPlayerView: View {
     private var topBar: some View {
         HStack(spacing: 12) {
             Button {
-                controller.isExpanded = false
-                dismiss()
+                Theme.haptic(.light)
+                minimize()
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundColor(.white)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 48, height: 48)
                     .background(Color.white.opacity(0.16), in: Circle())
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
 
             Spacer()
 
@@ -490,7 +526,7 @@ private struct MaterialPlayerBackdrop: View {
                         .resizable()
                         .scaledToFill()
                         .frame(width: screenSize.width, height: screenSize.height)
-                        .blur(radius: 42)
+                        .blur(radius: 24)
                         .saturation(1.3)
                         .opacity(0.45)
                         .clipped()
@@ -541,7 +577,7 @@ private struct MaterialPlayerBackdrop: View {
                         .resizable()
                         .scaledToFill()
                         .frame(width: screenSize.width, height: screenSize.height)
-                        .blur(radius: 50)
+                        .blur(radius: 24)
                         .opacity(0.36)
                         .clipped()
                 }
@@ -646,7 +682,7 @@ struct ExpressiveSeekTrack: View {
                 let handleHeight: CGFloat = isDragging ? 32 : 24
                 let handleGap: CGFloat = 6
 
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isPlaying || isDragging)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isPlaying || isDragging)) { timeline in
                     let t = timeline.date.timeIntervalSinceReferenceDate
                     // 1800ms wave period matching Mornye's expressive_seek_track.dart
                     let phase = CGFloat((t.truncatingRemainder(dividingBy: 1.8) / 1.8) * 2.0 * .pi)
@@ -672,7 +708,7 @@ struct ExpressiveSeekTrack: View {
                         // Active track (expressive animated sine wave when playing)
                         if activeEnd > 0 {
                             var activePath = Path()
-                            let step: CGFloat = 2.0
+                            let step: CGFloat = 4.0
                             let wavelength: CGFloat = 28.0
                             var x: CGFloat = 0
                             var first = true

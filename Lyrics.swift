@@ -666,7 +666,7 @@ struct SyncedLyricsView: View {
                 .padding(28)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !controller.isPlaying)) { _ in
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !controller.isPlaying)) { _ in
                     let now = controller.interpolatedTime()
                     let currentIdx = activeIndex(at: now)
                     ScrollViewReader { proxy in
@@ -794,7 +794,7 @@ struct PlayerLyricPreviewView: View {
     var body: some View {
         Group {
             if !loader.lines.isEmpty {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !controller.isPlaying)) { _ in
+                TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !controller.isPlaying)) { _ in
                     let now = controller.interpolatedTime()
                     let active = loader.lines.last { now >= $0.start && !$0.isGap }
                     Button(action: onTap) {
