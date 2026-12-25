@@ -54,6 +54,7 @@ final class FTPStreamProxy {
         let host: String
         let user: String
         let password: String
+        var driveFileID: String? = nil
     }
 
     private let lock = NSLock()
@@ -87,6 +88,27 @@ final class FTPStreamProxy {
         let currentPort = port
         lock.unlock()
 
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = "127.0.0.1"
+        components.port = Int(currentPort)
+        components.path = "/\(token)/\(name)"
+        return components.url
+    }
+
+    func driveURL(fileID: String, size: Int64, name: String) -> URL? {
+        guard startIfNeeded() else { return nil }
+        let entry = Entry(remote: "", size: size, name: name, host: "", user: "", password: "", driveFileID: fileID)
+        let token = UUID().uuidString
+        lock.lock()
+        entries[token] = entry
+        entryOrder.append(token)
+        while entryOrder.count > 1000 {
+            let old = entryOrder.removeFirst()
+            entries.removeValue(forKey: old)
+        }
+        let currentPort = port
+        lock.unlock()
         var components = URLComponents()
         components.scheme = "http"
         components.host = "127.0.0.1"
@@ -194,7 +216,7 @@ final class FTPStreamProxy {
             }
         }
 
-        if entry.size <= 0 {
+        if entry.size <= 0, entry.driveFileID == nil {
             transferGate.wait()
             defer { transferGate.signal() }
             do {
@@ -281,6 +303,26 @@ final class FTPStreamProxy {
         defer { transferGate.signal() }
         var headersSent = false
         do {
+            if let driveFileID = entry.driveFileID {
+                // Folio principle: exact ranges direct from Drive, in bounded
+                // chunks, never a whole-file download fallback.
+                var cursor = start
+                while cursor <= end {
+                    let chunkEnd = min(end, cursor + 4 * 1024 * 1024 - 1)
+                    let data = try DriveStore.fetchRange(fileID: driveFileID, start: cursor, end: chunkEnd)
+                    if !headersSent {
+                        headersSent = true
+                        guard send(fd, status: partial ? "206 Partial Content" : "200 OK", headers: headers, body: Data()) else { return }
+                    }
+                    guard sendAll(fd, data) else { return }
+                    cursor += Int64(data.count)
+                    if data.isEmpty { break }
+                }
+                if !headersSent {
+                    send(fd, status: "502 Bad Gateway", headers: [:], body: Data("Empty stream from Drive".utf8))
+                }
+                return
+            }
             let ftp = FTP()
             defer { ftp.quit() }
             try ftp.open(host: entry.host, user: entry.user, password: entry.password)
