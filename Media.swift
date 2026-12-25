@@ -1030,7 +1030,7 @@ final class MediaController: NSObject, ObservableObject, VLCMediaPlayerDelegate 
 
     private func startTimer() {
         timer?.invalidate()
-        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.refresh()
         }
         RunLoop.main.add(t, forMode: .common)
@@ -1266,13 +1266,15 @@ struct MediaPlayerView: View {
     let queue: [MediaQueueItem]
     let startIndex: Int
     let sessionOnly: Bool
+    var onMinimize: (() -> Void)? = nil
     @ObservedObject private var controller = MediaController.shared
     @State private var didLockLandscape = false
 
-    init(queue: [MediaQueueItem], startIndex: Int, sessionOnly: Bool = false) {
+    init(queue: [MediaQueueItem], startIndex: Int, sessionOnly: Bool = false, onMinimize: (() -> Void)? = nil) {
         self.queue = queue
         self.startIndex = startIndex
         self.sessionOnly = sessionOnly
+        self.onMinimize = onMinimize
     }
 
     private var isVideo: Bool {
@@ -1285,7 +1287,7 @@ struct MediaPlayerView: View {
             if isVideo {
                 VideoPlayerView()
             } else {
-                MusicPlayerView()
+                MusicPlayerView(onMinimize: onMinimize)
             }
             if !controller.error.isEmpty {
                 VStack(spacing: 12) {
