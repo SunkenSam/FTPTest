@@ -493,7 +493,7 @@ struct DriveView: View {
             }
             .fullScreenCover(item: $viewing) { file in
                 if isMediaFile(file.name) {
-                    MediaPlayerView(queue: mediaQueue, startIndex: mediaQueue.firstIndex { $0.title == file.name } ?? 0)
+                    MediaPlayerView(queue: mediaQueue, startIndex: mediaQueue.firstIndex { $0.title == file.name } ?? 0, onMinimize: { MediaController.shared.isExpanded = false; viewing = nil })
                 } else if let localURL {
                     ViewerView(folder: "Google Drive", siblings: [file.item], item: file.item, localURL: localURL)
                 }
