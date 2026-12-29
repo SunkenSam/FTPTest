@@ -1413,7 +1413,7 @@ struct DriveSettingsCard: View {
                     .autocorrectionDisabled()
                     .foregroundColor(Theme.text)
                 Divider().background(Theme.outline)
-                SecureField("Sealed client (from Folio, optional)", text: $sealedClient)
+                SecureField("Client secret (or sealed client)", text: $sealedClient)
                     .font(.caption)
                     .foregroundColor(Theme.text)
                 Divider().background(Theme.outline)
@@ -1460,7 +1460,7 @@ struct DriveSettingsCard: View {
                     .disabled(connectionCode.trimmingCharacters(in: .whitespaces).isEmpty)
                     .foregroundColor(Theme.sage)
                 }
-                Text("Uses the same Folio Auth site and read-only Drive access. Media streams in exact ranges direct from Google Drive, like Folio — no whole-file download fallback.")
+                Text("Paste the same Client ID and client secret as Folio — the secret is sealed automatically before sign-in. Uses the same Folio Auth site and read-only Drive access. Media streams in exact ranges direct from Google Drive, like Folio — no whole-file download fallback.")
                     .font(.caption)
                     .foregroundColor(Theme.softText)
                     .frame(maxWidth: .infinity, alignment: .leading)

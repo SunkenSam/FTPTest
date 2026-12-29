@@ -69,7 +69,46 @@ final class DriveStore: NSObject, ObservableObject, ASWebAuthenticationPresentat
     private var verifier = ""
 
     var clientID: String {
-        UserDefaults.standard.string(forKey: "googleClientID")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        Self.sanitisedClientID(UserDefaults.standard.string(forKey: "googleClientID") ?? "")
+    }
+
+    static func sanitisedClientID(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = trimmed.range(of: "[A-Za-z0-9._-]+\\.apps\\.googleusercontent\\.com", options: .regularExpression) {
+            return String(trimmed[range])
+        }
+        return trimmed
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    }
+
+    /// Seal a pasted raw client secret via folio-auth, like Folio does on save.
+    private func ensureSealed(authSite: String) async -> Bool {
+        let stored = (UserDefaults.standard.string(forKey: "googleDriveSealedClient") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard stored.hasPrefix("GOCSPX-") else { return true }
+        guard let url = URL(string: authSite.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) + "/api/seal-client") else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["clientId": clientID, "clientSecret": stored])
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            struct SealResponse: Decodable { let sealedClient: String? }
+            if (200..<300).contains(code),
+               let sealed = try? JSONDecoder().decode(SealResponse.self, from: data).sealedClient,
+               !sealed.isEmpty {
+                UserDefaults.standard.set(sealed, forKey: "googleDriveSealedClient")
+                return true
+            }
+            error = "Could not seal client secret — check Client ID and secret match."
+            return false
+        } catch {
+            self.error = "Could not seal client secret — network error."
+            return false
+        }
     }
 
     var reversedClientID: String {
@@ -78,11 +117,21 @@ final class DriveStore: NSObject, ObservableObject, ASWebAuthenticationPresentat
 
     func signIn() {
         error = ""
-        guard !clientID.isEmpty else {
-            error = "Paste the same Google OAuth Client ID used in Folio Settings."
+        guard clientID.hasSuffix(".apps.googleusercontent.com") else {
+            error = "Client ID looks wrong — paste only the ID ending .apps.googleusercontent.com, no https://"
             return
         }
-        let authSite = UserDefaults.standard.string(forKey: "googleDriveAuthSite") ?? "https://folio-auth.pages.dev"
+        // Persist the cleaned ID so a pasted https:// prefix does not recur.
+        UserDefaults.standard.set(clientID, forKey: "googleClientID")
+        busy = true
+        Task { @MainActor in
+            let authSite = UserDefaults.standard.string(forKey: "googleDriveAuthSite") ?? "https://folio-auth.pages.dev"
+            guard await ensureSealed(authSite: authSite) else { busy = false; return }
+            startSignIn(authSite: authSite)
+        }
+    }
+
+    private func startSignIn(authSite: String) {
         let sealed = UserDefaults.standard.string(forKey: "googleDriveSealedClient") ?? ""
         let state = Self.randomURLSafe(32)
         UserDefaults.standard.set(state, forKey: "googleDriveAuthState")
@@ -99,7 +148,7 @@ final class DriveStore: NSObject, ObservableObject, ASWebAuthenticationPresentat
         if !email.isEmpty {
             components.queryItems?.append(URLQueryItem(name: "hint", value: email))
         }
-        guard let url = components.url else { return }
+        guard let url = components.url else { busy = false; return }
         busy = true
         let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "routerfiles") { [weak self] callback, authError in
             Task { @MainActor in
