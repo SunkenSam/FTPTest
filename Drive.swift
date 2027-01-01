@@ -459,9 +459,10 @@ struct DriveView: View {
                 Theme.background.ignoresSafeArea()
                 if !drive.signedIn {
                     VStack(spacing: 16) {
-                        Image(systemName: "externaldrive.badge.icloud")
+                        Image(systemName: "icloud.fill")
                             .font(.system(size: 52))
-                            .foregroundColor(Theme.sage)
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundColor(.blue)
                         Text("Google Drive")
                             .font(.title2.weight(.bold))
                             .foregroundColor(Theme.text)

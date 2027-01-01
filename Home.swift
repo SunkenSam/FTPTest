@@ -66,7 +66,7 @@ struct HomeView: View {
                     // 1. Greeting
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Theme.largeTitle(greeting)
-                        Image(systemName: "leaf.fill")
+                        Image(systemName: "sparkles")
                             .foregroundColor(Theme.sage)
                             .font(.title3)
                             .accessibilityHidden(true)

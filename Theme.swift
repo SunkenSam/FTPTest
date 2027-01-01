@@ -460,37 +460,24 @@ struct Chip: View {
     }
 }
 
+// MARK: - iOS-style file & folder icons (SF Symbols, Files-app vibe)
+
 struct FolderIcon: View {
     let name: String
     var size: CGFloat = 48
 
     var body: some View {
-        let base = Theme.folderColor(for: name)
-        ZStack(alignment: .bottom) {
-            RoundedRectangle(cornerRadius: size * 0.14, style: .continuous)
-                .fill(base.opacity(0.68))
-                .frame(width: size * 0.44, height: size * 0.22)
-                .offset(x: -size * 0.22, y: -size * 0.56)
-
-            RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
-                .fill(base.opacity(0.75))
-                .frame(width: size, height: size * 0.72)
-
-            RoundedRectangle(cornerRadius: size * 0.08, style: .continuous)
-                .fill(Theme.text.opacity(0.92))
-                .frame(width: size * 0.76, height: size * 0.46)
-                .offset(y: -size * 0.20)
-
-            RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
-                .fill(base)
-                .frame(width: size, height: size * 0.58)
-                .overlay(
-                    RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
-                )
-        }
-        .frame(width: size, height: size * 0.82)
-        .accessibilityHidden(true)
+        // iOS Files folder: filled SF Symbol in system blue, palette-rendered
+        // so the tab/front get the two-tone depth of the real thing.
+        Image(systemName: "folder.fill")
+            .font(.system(size: size * 0.92, weight: .regular))
+            .symbolRenderingMode(.palette)
+            .foregroundStyle(
+                Color(red: 0.35, green: 0.65, blue: 1.0),
+                Color(red: 0.10, green: 0.45, blue: 0.95)
+            )
+            .frame(width: size, height: size * 0.82)
+            .accessibilityHidden(true)
     }
 }
 
@@ -499,30 +486,50 @@ struct FileBadge: View {
     var size: CGFloat = 44
     var thumbnail: UIImage? = nil
 
+    /// SF Symbol + iOS system colour per file type, like the Files app.
     private var spec: (symbol: String, tint: Color) {
         let e = (name as NSString).pathExtension.lowercased()
         switch e {
         case "pdf":
-            return ("doc.richtext.fill", Theme.rose)
+            return ("doc.richtext.fill", .red)
         case "sdocx":
-            return ("note.text", Theme.butter)
-        case "jpg", "jpeg", "png", "heic", "gif", "webp":
-            return ("photo.fill", Theme.sky)
+            return ("note.text", .yellow)
+        case "jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "tiff", "bmp", "svg":
+            return ("photo.fill", .green)
         case "mp4", "mov", "m4v", "3gp", "3gpp", "mkv", "webm", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg", "mpeg", "ogv", "divx", "vob", "rm", "rmvb", "asf", "f4v":
-            return ("play.rectangle.fill", Theme.peach)
+            return ("play.rectangle.fill", .blue)
         case "mp3", "m4a", "aac", "wav", "wave", "flac", "aif", "aiff", "caf", "alac", "ogg", "oga", "opus", "wma", "mka", "ape", "mp2", "amr", "awb", "dts", "ac3", "eac3", "m4b", "aax":
-            return ("music.note", Theme.accent)
-        case "zip", "rar", "7z", "tar", "gz":
-            return ("shippingbox.fill", Theme.peach)
-        case "txt", "md", "rtf":
-            return ("doc.text.fill", Theme.accent)
+            return ("music.note", .pink)
+        case "zip", "rar", "7z", "tar", "gz", "bz2", "xz":
+            return ("archivebox.fill", .orange)
+        case "xls", "xlsx", "csv", "numbers":
+            return ("tablecells.fill", .green)
+        case "ppt", "pptx", "key":
+            return ("rectangle.on.rectangle.fill", .orange)
+        case "doc", "docx", "pages", "odt":
+            return ("doc.text.fill", .blue)
+        case "txt", "md", "rtf", "log":
+            return ("doc.plaintext.fill", .gray)
+        case "epub", "mobi", "azw", "azw3":
+            return ("book.closed.fill", .orange)
+        case "srt", "vtt", "ass", "ssa", "ttml", "lrc", "elrc":
+            return ("captions.bubble.fill", .teal)
+        case "swift", "kt", "java", "c", "cpp", "h", "py", "js", "ts", "html", "css", "json", "xml", "sh", "yml", "yaml":
+            return ("chevron.left.forwardslash.chevron.right", .purple)
+        case "ipa", "dmg", "pkg", "apk", "exe":
+            return ("app.fill", .indigo)
+        case "ttf", "otf", "woff", "woff2":
+            return ("textformat", .purple)
+        case "iso", "img":
+            return ("externaldrive.fill", .gray)
         default:
-            return ("doc.fill", Theme.softText)
+            return ("doc.fill", .gray)
         }
     }
 
     var body: some View {
         let s = spec
+        let ext = (name as NSString).pathExtension.uppercased()
         Group {
             if let thumbnail = thumbnail {
                 Image(uiImage: thumbnail)
@@ -535,15 +542,33 @@ struct FileBadge: View {
                             .strokeBorder(Theme.outline, lineWidth: 1)
                     )
             } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: Theme.thumbRadius, style: .continuous)
-                        .fill(s.tint.opacity(0.18))
-                    RoundedRectangle(cornerRadius: Theme.thumbRadius, style: .continuous)
-                        .strokeBorder(s.tint.opacity(0.35), lineWidth: 1)
+                // iOS Files document: white page, coloured glyph, extension tag.
+                ZStack(alignment: .bottom) {
+                    RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
+                        .fill(Color.white)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: size * 0.16, style: .continuous)
+                                .strokeBorder(Color.black.opacity(0.10), lineWidth: 1)
+                        )
+                        .shadow(color: Color.black.opacity(0.18), radius: 3, y: 1)
                     Image(systemName: s.symbol)
-                        .font(.system(size: size * 0.42, weight: .medium))
+                        .font(.system(size: size * 0.40, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
                         .foregroundColor(s.tint)
+                        .offset(y: -size * 0.18)
+                    if !ext.isEmpty {
+                        Text(ext)
+                            .font(.system(size: max(7, size * 0.17), weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1.5)
+                            .background(s.tint, in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+                            .padding(.bottom, size * 0.09)
+                    }
                 }
+                .frame(width: size * 0.82, height: size)
                 .frame(width: size, height: size)
             }
         }
@@ -561,6 +586,7 @@ struct EmptyState: View {
         VStack(spacing: 14) {
             Image(systemName: icon)
                 .font(.system(size: 38, weight: .light))
+                .symbolRenderingMode(.hierarchical)
                 .foregroundColor(Theme.accent)
                 .frame(width: 72, height: 72)
                 .background(Theme.card, in: Circle())

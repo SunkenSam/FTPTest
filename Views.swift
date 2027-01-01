@@ -1035,7 +1035,7 @@ struct OfflineView: View {
 
                     if shownFiles.isEmpty {
                         EmptyState(
-                            icon: files.isEmpty ? "iphone" : "magnifyingglass",
+                            icon: files.isEmpty ? "arrow.down.circle" : "magnifyingglass",
                             message: files.isEmpty
                                 ? "Files you download from your router stay here for offline viewing."
                                 : "No offline items match this filter.",
@@ -1489,15 +1489,15 @@ struct GlassPillNavBar: View {
     private let items: [(tag: Int, title: String, icon: String)] = [
         (0, "Home", "house"),
         (1, "Browse", "folder"),
-        (5, "Drive", "externaldrive.badge.icloud"),
+        (5, "Drive", "icloud"),
         (2, "Transfers", "arrow.up.arrow.down"),
-        (3, "Offline", "iphone"),
+        (3, "Offline", "arrow.down.circle"),
         (4, "Settings", "gearshape")
     ]
 
     private func filledIcon(_ icon: String) -> String {
         switch icon {
-        case "house", "folder", "iphone", "gearshape":
+        case "house", "folder", "icloud", "arrow.down.circle", "gearshape":
             return icon + ".fill"
         default:
             return icon
