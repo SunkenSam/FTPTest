@@ -498,32 +498,61 @@ struct DriveView: View {
                                 Text(error).font(.subheadline).foregroundColor(Theme.rose)
                             } else {
                                 ForEach(files) { file in
-                                    Button { open(file) } label: {
-                                        HStack(spacing: 12) {
-                                            if file.isFolder {
-                                                FolderIcon(name: file.name, size: 44)
-                                            } else {
-                                                FileBadge(name: file.name, size: 44)
-                                            }
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                Text(file.name)
-                                                    .font(.body.weight(.medium))
-                                                    .foregroundColor(Theme.text)
-                                                    .lineLimit(2)
-                                                if !file.isFolder {
-                                                    Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
-                                                        .font(.caption)
-                                                        .foregroundColor(Theme.softText)
+                                    HStack(spacing: 12) {
+                                        Button { open(file) } label: {
+                                            HStack(spacing: 12) {
+                                                if file.isFolder {
+                                                    FolderIcon(name: file.name, size: 44)
+                                                } else {
+                                                    FileBadge(name: file.name, size: 44)
                                                 }
+                                                VStack(alignment: .leading, spacing: 3) {
+                                                    Text(file.name)
+                                                        .font(.body.weight(.medium))
+                                                        .foregroundColor(Theme.text)
+                                                        .lineLimit(2)
+                                                        .multilineTextAlignment(.leading)
+                                                    if !file.isFolder {
+                                                        Text(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file))
+                                                            .font(.caption)
+                                                            .foregroundColor(Theme.softText)
+                                                    }
+                                                }
+                                                Spacer()
                                             }
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundColor(Theme.softText)
+                                            .contentShape(Rectangle())
                                         }
-                                        .softCard(padding: 10, cornerRadius: 16)
+                                        .buttonStyle(.plain)
+                                        if !file.isFolder && !file.mimeType.hasPrefix("application/vnd.google-apps.") {
+                                            Button {
+                                                Theme.haptic(.light)
+                                                DriveDownloadManager.shared.enqueue(file)
+                                            } label: {
+                                                Image(systemName: "arrow.down.circle.fill")
+                                                    .font(.title2)
+                                                    .foregroundColor(Theme.sage)
+                                                    .frame(width: 40, height: 40)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Download \(file.name) in background")
+                                        }
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundColor(Theme.softText)
                                     }
-                                    .buttonStyle(.plain)
+                                    .softCard(padding: 10, cornerRadius: 16)
+                                    .contextMenu {
+                                        if !file.isFolder && !file.mimeType.hasPrefix("application/vnd.google-apps.") {
+                                            Button {
+                                                DriveDownloadManager.shared.enqueue(file)
+                                            } label: {
+                                                Label("Download in background", systemImage: "arrow.down.circle")
+                                            }
+                                        }
+                                        Button { open(file) } label: {
+                                            Label(file.isFolder ? "Open folder" : "Open", systemImage: "arrow.up.forward.app")
+                                        }
+                                    }
                                 }
                             }
                         }

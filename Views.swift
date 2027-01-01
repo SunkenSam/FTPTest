@@ -813,6 +813,7 @@ struct ActivityView: UIViewControllerRepresentable {
 
 struct TransfersView: View {
     @EnvironmentObject var model: Model
+    @ObservedObject private var driveDownloads = DriveDownloadManager.shared
 
     private var activeJobs: [Job] { model.jobs.reversed().filter(\.isActive) }
     private var failedJobs: [Job] { model.jobs.reversed().filter(\.isFailed) }
@@ -822,13 +823,16 @@ struct TransfersView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.sectionGap) {
-                    if model.jobs.isEmpty {
+                    if model.jobs.isEmpty && driveDownloads.records.isEmpty {
                         EmptyState(
                             icon: "arrow.up.arrow.down",
                             message: "Uploads and downloads will appear here."
                         )
                         .padding(.top, 40)
                     } else {
+                        if !driveDownloads.records.isEmpty {
+                            driveSection
+                        }
                         if !activeJobs.isEmpty {
                             section("Active", jobs: activeJobs)
                         }
@@ -846,15 +850,75 @@ struct TransfersView: View {
             .background(VyseAmbientBackground())
             .navigationTitle("Transfers")
             .toolbar {
-                if !doneJobs.isEmpty {
+                if !doneJobs.isEmpty || driveDownloads.records.contains(where: \.isDone) {
                     ToolbarItem(placement: .navigationBarTrailing) {
                         Button("Clear finished") {
                             Theme.haptic(.light)
                             model.clearFinished()
+                            driveDownloads.clearFinished()
                         }
                         .foregroundColor(Theme.peach)
                     }
                 }
+            }
+        }
+    }
+
+    private var driveSection: some View {
+        VStack(alignment: .leading, spacing: Theme.cardGap) {
+            Theme.sectionTitle("Google Drive (\(driveDownloads.records.count))")
+            ForEach(driveDownloads.records) { record in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        FileBadge(name: record.name, size: 40)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(record.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundColor(Theme.text)
+                                .lineLimit(1)
+                            Text("Drive download · \(record.state)")
+                                .font(.caption)
+                                .foregroundColor(record.isFailed ? Theme.rose : (record.isDone ? Theme.sage : Theme.softText))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        if record.isActive {
+                            Button("Pause") { driveDownloads.pause(record.id) }
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(Theme.peach)
+                                .frame(minHeight: 36)
+                        } else if record.isPaused || record.isFailed {
+                            Button("Resume") { driveDownloads.resume(record.id) }
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(Theme.sage)
+                                .frame(minHeight: 36)
+                        }
+                        if !record.isDone {
+                            Button("Cancel") { driveDownloads.cancel(record.id) }
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(Theme.rose)
+                                .frame(minHeight: 36)
+                        }
+                    }
+                    if !record.isDone {
+                        ProgressView(value: record.fraction)
+                            .tint(record.isFailed ? Theme.rose : Theme.sage)
+                    }
+                    HStack {
+                        Text(record.isDone
+                             ? "Saved to Downloads · \(bytes(record.total))"
+                             : "\(bytes(record.done)) of \(bytes(record.total)) · \(Int(record.fraction * 100))%")
+                            .font(.caption)
+                            .foregroundColor(Theme.softText)
+                        Spacer()
+                        if record.isActive, let speed = driveDownloads.speeds[record.id], speed > 0 {
+                            Text("\(bytes(Int64(speed)))/s")
+                                .font(.caption)
+                                .foregroundColor(Theme.sage)
+                        }
+                    }
+                }
+                .softCard()
             }
         }
     }
@@ -1331,6 +1395,22 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         AppDelegate.orientationLock
     }
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        // Reconnect the background download session so in-flight Drive
+        // downloads resume/reconcile on every launch.
+        _ = DriveDownloadManager.shared
+        return true
+    }
+    func application(_ application: UIApplication,
+                     handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard identifier == DriveDownloadManager.sessionIdentifier else {
+            completionHandler()
+            return
+        }
+        DriveDownloadManager.shared.handleBackgroundEvents(completion: completionHandler)
+    }
 }
 
 @main
@@ -1349,31 +1429,38 @@ struct RouterFilesApp: App {
 
     var body: some Scene {
         WindowGroup {
-            TabView(selection: $tab) {
-                HomeView(goToBrowse: { tab = 1 })
-                    .tabItem { Label("Home", systemImage: "house") }
-                    .tag(0)
-                BrowseView()
-                    .tabItem { Label("Browse", systemImage: "folder") }
-                    .tag(1)
-                DriveView()
-                    .tabItem { Label("Drive", systemImage: "externaldrive.badge.icloud") }
-                    .tag(5)
-                TransfersView()
-                    .tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down") }
-                    .tag(2)
-                OfflineView()
-                    .tabItem { Label("Offline", systemImage: "iphone") }
-                    .tag(3)
-                SettingsView()
-                    .tabItem { Label("Settings", systemImage: "gearshape") }
-                    .tag(4)
-            }
-            .overlay(alignment: .bottom) {
-                if media.hasMedia && !media.isExpanded {
-                    MiniPlayerView()
-                        .padding(.bottom, 54)
+            ZStack(alignment: .bottom) {
+                TabView(selection: $tab) {
+                    HomeView(goToBrowse: { tab = 1 })
+                        .tag(0)
+                        .toolbar(.hidden, for: .tabBar)
+                    BrowseView()
+                        .tag(1)
+                        .toolbar(.hidden, for: .tabBar)
+                    DriveView()
+                        .tag(5)
+                        .toolbar(.hidden, for: .tabBar)
+                    TransfersView()
+                        .tag(2)
+                        .toolbar(.hidden, for: .tabBar)
+                    OfflineView()
+                        .tag(3)
+                        .toolbar(.hidden, for: .tabBar)
+                    SettingsView()
+                        .tag(4)
+                        .toolbar(.hidden, for: .tabBar)
                 }
+                .safeAreaInset(edge: .bottom) {
+                    Color.clear.frame(height: 72)
+                }
+                VStack(spacing: 8) {
+                    if media.hasMedia && !media.isExpanded {
+                        MiniPlayerView()
+                    }
+                    GlassPillNavBar(selection: $tab)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
             }
             .fullScreenCover(isPresented: $media.isExpanded) {
                 MediaPlayerView(queue: media.queue, startIndex: media.queueIndex, sessionOnly: true)
@@ -1387,6 +1474,84 @@ struct RouterFilesApp: App {
                 themeStore.applyGlobalBarAppearance()
             }
         }
+    }
+}
+
+// MARK: - Glass Pill Navigation Bar
+
+/// Normal tab bar, restyled as a floating pill with a glass (material)
+/// background. Selection tags match the TabView tags above.
+struct GlassPillNavBar: View {
+    @Binding var selection: Int
+    @ObservedObject private var themeStore = ThemeStore.shared
+    @ObservedObject private var driveDownloads = DriveDownloadManager.shared
+
+    private let items: [(tag: Int, title: String, icon: String)] = [
+        (0, "Home", "house"),
+        (1, "Browse", "folder"),
+        (5, "Drive", "externaldrive.badge.icloud"),
+        (2, "Transfers", "arrow.up.arrow.down"),
+        (3, "Offline", "iphone"),
+        (4, "Settings", "gearshape")
+    ]
+
+    private func filledIcon(_ icon: String) -> String {
+        switch icon {
+        case "house", "folder", "iphone", "gearshape":
+            return icon + ".fill"
+        default:
+            return icon
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(items, id: \.tag) { item in
+                let selected = selection == item.tag
+                Button {
+                    if selection != item.tag {
+                        Theme.haptic(.light)
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                            selection = item.tag
+                        }
+                    }
+                } label: {
+                    VStack(spacing: 2) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: selected ? filledIcon(item.icon) : item.icon)
+                                .font(.system(size: 19, weight: .medium))
+                            if item.tag == 2,
+                               driveDownloads.records.contains(where: \.isActive) {
+                                Circle()
+                                    .fill(themeStore.current.accent)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: 6, y: -3)
+                            }
+                        }
+                        Text(item.title)
+                            .font(.system(size: 9, weight: selected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .foregroundColor(selected ? themeStore.current.accent : Theme.softText)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .background(
+                        selected ? themeStore.current.accent.opacity(0.18) : Color.clear,
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.35), radius: 18, y: 6)
     }
 }
 
