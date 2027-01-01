@@ -26,9 +26,38 @@ jobs:
             -framework CoreGraphics -framework CoreMedia -framework CoreVideo \
             -framework Foundation -framework OpenGLES -framework QuartzCore \
             -framework Security -framework UIKit -framework VideoToolbox \
+            -framework ActivityKit -framework UserNotifications \
             -Xlinker -lbz2 -Xlinker -lc++ -Xlinker -liconv \
             -Xlinker -rpath -Xlinker @executable_path/Frameworks \
             -Xlinker -headerpad_max_install_names *.swift -o $APP/RouterFiles
+          # Live Activity widget extension (lock screen / Dynamic Island)
+          APPEX=$APP/PlugIns/RouterFilesWidgets.appex
+          mkdir -p $APPEX
+          xcrun -sdk iphoneos swiftc -O -target arm64-apple-ios16.1 -parse-as-library \
+            -framework ActivityKit -framework Foundation -framework SwiftUI -framework WidgetKit \
+            -Xlinker -rpath -Xlinker @executable_path/Frameworks \
+            -Xlinker -rpath -Xlinker @executable_path/../../Frameworks \
+            -Xlinker -e -Xlinker _NSExtensionMain \
+            DownloadActivity.swift Widgets/DownloadWidget.swift -o $APPEX/RouterFilesWidgets
+          cat > $APPEX/Info.plist <<'WPLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>Router Files</string>
+            <key>CFBundleExecutable</key><string>RouterFilesWidgets</string>
+            <key>CFBundleIdentifier</key><string>com.personal.routerfiles.widgets</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>RouterFilesWidgets</string>
+            <key>CFBundlePackageType</key><string>XPC!</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleVersion</key><string>4</string>
+            <key>MinimumOSVersion</key><string>16.1</string>
+            <key>NSExtension</key><dict>
+              <key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string>
+            </dict>
+          </dict></plist>
+          WPLIST
           swift - "$APP" <<'ICON'
           import AppKit
 
@@ -120,6 +149,7 @@ jobs:
             </dict>
             <key>NSLocalNetworkUsageDescription</key><string>Connects to your router over FTP.</string>
             <key>UIBackgroundModes</key><array><string>audio</string></array>
+            <key>NSSupportsLiveActivities</key><true/>
             <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
           </dict></plist>
           PLIST
@@ -127,6 +157,7 @@ jobs:
           tar xzf twango-sdocx-1.1.0.tgz
           cp package/sdocx.js package/sdocx_bg.wasm $APP/
           codesign -f -s - $APP/Frameworks/MobileVLCKit.framework
+          codesign -f -s - $APP/PlugIns/RouterFilesWidgets.appex
           codesign -f -s - $APP
           zip -qry RouterFiles.ipa Payload
           zip -qj RouterFiles.zip RouterFiles.ipa
